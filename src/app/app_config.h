@@ -1,0 +1,71 @@
+#ifndef APP_GLOBAL_CONFIG_H
+#define APP_GLOBAL_CONFIG_H
+
+/*
+ * Centralized Application Thread & Profile Configurations (GEMINI.md Section 3).
+ * Maps Kconfig symbols to compile-time constants across all deployment profiles.
+ */
+
+#ifdef CONFIG_APP_MAIN_THREAD_PRIORITY
+#define APP_MAIN_THREAD_PRIORITY      CONFIG_APP_MAIN_THREAD_PRIORITY
+#else
+#define APP_MAIN_THREAD_PRIORITY      5
+#endif
+
+#ifdef CONFIG_APP_MAIN_THREAD_STACK_SIZE
+#define APP_MAIN_THREAD_STACK_SIZE    CONFIG_APP_MAIN_THREAD_STACK_SIZE
+#else
+#define APP_MAIN_THREAD_STACK_SIZE    2048
+#endif
+
+/* Asset Tracker Defaults */
+#define TELEMETRY_PUBLISH_INTERVAL_SEC   5
+#define LOW_BATTERY_THRESHOLD_PERCENT    15
+
+/* Autopilot Real-Time Cooperative Control Loop Defaults */
+#define IMU_SAMPLING_RATE_HZ             100
+#define CONTROL_LOOP_RATE_HZ             50
+#define IMU_SAMPLING_PERIOD_MS           (1000 / IMU_SAMPLING_RATE_HZ)
+#define CONTROL_LOOP_PERIOD_MS           (1000 / CONTROL_LOOP_RATE_HZ)
+
+/* Environmental Monitor Defaults */
+#define SENSOR_READ_INTERVAL_SEC         5
+#define UPLINK_INTERVAL_SEC              60
+
+/* Travel History Logger Defaults */
+#define LOG_INTERVAL_MS                  1000
+#define ATTITUDE_FILTER_ALPHA            0.98f
+#define KALMAN_Q_ANGLE                   0.001f
+#define KALMAN_Q_BIAS                    0.003f
+#define KALMAN_R_MEASURE                 0.030f
+
+/* Hardware Diagnostic & Remote TCP Command Suite Defaults */
+#ifdef CONFIG_APP_HW_TEST_SERVER_HOST
+#define SERVER_HOST                      CONFIG_APP_HW_TEST_SERVER_HOST
+#else
+#define SERVER_HOST                      "s4.sytemonitor.co.uk"
+#endif
+
+#ifdef CONFIG_APP_HW_TEST_SERVER_FALLBACK_IP
+#define SERVER_FALLBACK_IP               CONFIG_APP_HW_TEST_SERVER_FALLBACK_IP
+#else
+#define SERVER_FALLBACK_IP               "31.187.72.179"
+#endif
+
+#ifdef CONFIG_APP_HW_TEST_SERVER_PORT
+#define SERVER_PORT                      CONFIG_APP_HW_TEST_SERVER_PORT
+#else
+#define SERVER_PORT                      1200
+#endif
+
+#ifdef CONFIG_APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
+#define INACTIVITY_TIMEOUT_SEC           CONFIG_APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
+#else
+#define INACTIVITY_TIMEOUT_SEC           60
+#endif
+
+#define JSON_BUFFER_SIZE                 1024
+#define HEARTBEAT_INTERVAL_MS            1000
+#define TCP_POLL_INTERVAL_MS             200
+
+#endif /* APP_GLOBAL_CONFIG_H */

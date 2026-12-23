@@ -2,53 +2,50 @@
  * Copyright (c) 2026 Nordic Semiconductor ASA
  *
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ *
+ * Device Tree Overlay for Nordic Thingy:91 X (nRF9151 Non-Secure target, PCA20065)
+ * Enables onboard I2C2 & SPI3 sensors alongside nRF7002 Wi-Fi companion IC.
  */
 
 #include <thingy91x_wifi.dtsi>
 
-/*
- * Device Tree Overlay Template for Nordic Thingy:91 X (nRF9151 NS target)
- * Use this file to customize pin routing, sensor configurations, and enabled buses.
- */
-
 / {
 	aliases {
-		/* Add application-specific aliases here */
+		env-sensor = &bme680;
+		mag-sensor = &magnetometer;
+		accel-lp = &accelerometer_lp;
+		imu-sensor = &accelerometer_hp;
+		ext-flash = &flash_ext;
 	};
 };
 
 &i2c2 {
 	status = "okay";
 	clock-frequency = <I2C_BITRATE_FAST>;
-
-	bme680: bme680@76 {
-		compatible = "bosch,bme680";
-		reg = <0x76>;
-		label = "BME688_ENVIRONMENTAL";
-	};
-
-	adxl372: adxl372@53 {
-		compatible = "adi,adxl372";
-		reg = <0x53>;
-		label = "ADXL372_HIGH_G";
-	};
-
-	npm1300: npm1300@6b {
-		compatible = "nordic,npm1300";
-		reg = <0x6b>;
-		label = "NPM1300_PMIC";
-	};
-
-	bmm150: bmm150@10 {
-		compatible = "bosch,bmm150";
-		reg = <0x10>;
-		label = "BMM150_MAGNETOMETER";
-	};
 };
 
-/* Example: Enabling low power states on UART console */
+/* Bosch BME688 Environmental Sensor (Temperature, Humidity, Pressure, Gas/VOC) on I2C2 @ 0x76 */
+&bme680 {
+	status = "okay";
+};
+
+/* Analog Devices ADXL367 Ultra-Low-Power 3-Axis Accelerometer on I2C2 @ 0x1D */
+&accelerometer_lp {
+	status = "okay";
+};
+
+/* Bosch BMM350 3-Axis Geomagnetic / Magnetometer Sensor on I2C2 @ 0x14 */
+&magnetometer {
+	status = "okay";
+};
+
+/* Bosch BMI270 6-Axis High-Performance IMU (Accel + Gyro) on SPI3 CS2 */
+&accelerometer_hp {
+	status = "okay";
+};
+
+/* Console UART0 configuration (disable HW flow control for VCOM terminal compatibility) */
 &uart0 {
 	status = "okay";
-	/* Enable power management control for the UART driver */
 	/delete-property/ hw-flow-control;
 };

@@ -1,4 +1,5 @@
 #include "matrix.h"
+#include <errno.h>
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
@@ -31,7 +32,7 @@ void matrix_set_zero(struct matrix *m)
 int matrix_add(const struct matrix *a, const struct matrix *b, struct matrix *out)
 {
     if (a->rows != b->rows || a->cols != b->cols) {
-        return -1; /* Dimension mismatch */
+        return -EINVAL; /* Dimension mismatch */
     }
     out->rows = a->rows;
     out->cols = a->cols;
@@ -46,7 +47,7 @@ int matrix_add(const struct matrix *a, const struct matrix *b, struct matrix *ou
 int matrix_sub(const struct matrix *a, const struct matrix *b, struct matrix *out)
 {
     if (a->rows != b->rows || a->cols != b->cols) {
-        return -1; /* Dimension mismatch */
+        return -EINVAL; /* Dimension mismatch */
     }
     out->rows = a->rows;
     out->cols = a->cols;
@@ -61,7 +62,7 @@ int matrix_sub(const struct matrix *a, const struct matrix *b, struct matrix *ou
 int matrix_mult(const struct matrix *a, const struct matrix *b, struct matrix *out)
 {
     if (a->cols != b->rows) {
-        return -1; /* Dimension mismatch */
+        return -EINVAL; /* Dimension mismatch */
     }
     
     /* Use a temporary matrix to allow in-place multiplication (e.g. matrix_mult(&A, &B, &A)) */
@@ -100,7 +101,7 @@ int matrix_transpose(const struct matrix *in, struct matrix *out)
 int matrix_invert(const struct matrix *in, struct matrix *out)
 {
     if (in->rows != in->cols) {
-        return -1; /* Must be square */
+        return -EINVAL; /* Must be square */
     }
     
     int n = in->rows;
@@ -126,7 +127,7 @@ int matrix_invert(const struct matrix *in, struct matrix *out)
         
         /* Check singularity */
         if (max_val < 1e-9f) {
-            return -2; /* Singular matrix */
+            return -EDOM; /* Singular matrix */
         }
         
         /* Swap rows if necessary */

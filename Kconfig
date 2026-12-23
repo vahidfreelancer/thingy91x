@@ -14,55 +14,174 @@ choice APP_PROFILE
       Select which application module profile to compile.
 
 config APP_PROFILE_HELLO_WORLD
-    bool "Hello World (Testing/Diagnostic)"
+    bool "Hello World (Baseline Diagnostic)"
     help
-      Compiles a simple hello world application for basic hardware validation.
+      Compiles a minimal hello world application for basic boot validation.
 
 config APP_PROFILE_ASSET_TRACKER
     bool "Asset Tracker (Long Life)"
+    select APP_EVENT_BUS
+    select APP_DRIVER_BUTTONS
+    select APP_DRIVER_LED
+    select APP_DRIVER_HIGH_G
+    select APP_DRIVER_IMU
+    select APP_DRIVER_MAGNETOMETER
+    select APP_DRIVER_PMIC
+    select APP_DRIVER_WIFI_SCAN
+    select APP_DRIVER_CELLULAR
+    select APP_SERVICE_FUSION
     help
-      Compiles the long-life asset tracking application utilizing low-power LTE-M/NB-IoT, GNSS, and sensing.
+      Compiles the long-life asset tracking application utilizing low-power
+      LTE-M/NB-IoT, Wi-Fi LBS scanning, 9-DOF EKF fusion, and impact sensing.
 
 config APP_PROFILE_AUTOPILOT
-    bool "Autopilot System (Real-time)"
+    bool "Autopilot System (Real-time Cooperative Control)"
+    select APP_DRIVER_IMU
+    select APP_DRIVER_MAGNETOMETER
+    select APP_LIB_EKF
     help
-      Compiles the real-time autopilot/controller application with high-rate IMU loops and navigation control.
+      Compiles the real-time autopilot/controller application with high-rate
+      cooperative IMU/magnetometer loops and 7-state EKF attitude estimation.
 
 config APP_PROFILE_ENV_MONITOR
     bool "Environmental Sensor Node"
+    select APP_EVENT_BUS
+    select APP_DRIVER_ENVIRONMENT
+    select APP_DRIVER_PMIC
+    select APP_DRIVER_LED
+    select APP_SERVICE_STORAGE
     help
-      Compiles the environmental monitoring node using low-power local sensors and occasional telemetry uplinks.
+      Compiles the ultra-low-power environmental monitoring node using BME688
+      sensing, device PM sleep states, and periodic telemetry queuing.
 
 config APP_PROFILE_TRAVEL_HISTORY
     bool "Travel History Log Node"
+    select APP_DRIVER_IMU
+    select APP_DRIVER_GNSS
+    select APP_LIB_ATTITUDE
+    select APP_LIB_KALMAN
+    select APP_SERVICE_STORAGE
     help
-      Compiles the travel history application, logging GNSS/IMU/Attitude data every 1 second to flash.
+      Compiles the travel history application, logging GNSS/IMU/Attitude data
+      periodically to LittleFS flash storage.
 
 config APP_PROFILE_HW_TEST
     bool "Hardware Diagnostic & Remote Test Suite Profile"
+    select APP_EVENT_BUS
+    select APP_DRIVER_BUTTONS
+    select APP_DRIVER_LED
+    select APP_DRIVER_ENVIRONMENT
+    select APP_DRIVER_HIGH_G
+    select APP_DRIVER_IMU
+    select APP_DRIVER_MAGNETOMETER
+    select APP_DRIVER_PMIC
+    select APP_DRIVER_WIFI_SCAN
+    select APP_DRIVER_CELLULAR
+    select APP_SERVICE_FUSION
     help
-      Compiles the hardware diagnostic test suite profile connecting to s4.sytemonitor.co.uk:1200 upon button press.
+      Compiles the command-responsive hardware diagnostic test suite connecting
+      over cellular TCP upon button press with 60s inactivity deep sleep.
 
 endchoice
 
 endmenu
 
-menu "Application Thread Configurations"
-    depends on !APP_PROFILE_HELLO_WORLD
+menu "Modular Subsystem Features"
+
+config APP_EVENT_BUS
+    bool "Application Event Manager Bus"
+    select APP_EVENT_MANAGER
+    default y if !APP_PROFILE_HELLO_WORLD
+    help
+      Enable decoupled event-driven messaging via NCS Application Event Manager.
+
+config APP_DRIVER_BUTTONS
+    bool "User Push Buttons HAL Driver (Debounced + Event Driven)"
+
+config APP_DRIVER_LED
+    bool "RGB Status LED HAL Driver (PWM / GPIO Animated)"
+
+config APP_DRIVER_ENVIRONMENT
+    bool "Environmental Sensor HAL Driver (BME688)"
+
+config APP_DRIVER_HIGH_G
+    bool "Shock / Motion Accelerometer HAL Driver (ADXL367 / BMI270)"
+
+config APP_DRIVER_IMU
+    bool "6-Axis Inertial Measurement Unit HAL Driver (BMI270)"
+
+config APP_DRIVER_MAGNETOMETER
+    bool "3-Axis Magnetometer HAL Driver (BMM350)"
+
+config APP_DRIVER_PMIC
+    bool "PMIC Charger, Fuel Gauge & Sensor Rail HAL Driver (nPM1300)"
+
+config APP_DRIVER_CELLULAR
+    bool "nRF9151 Cellular Modem & AT Telemetry HAL Driver"
+
+config APP_DRIVER_GNSS
+    bool "nRF9151 GNSS Receiver HAL Driver"
+
+config APP_DRIVER_WIFI_SCAN
+    bool "nRF7002 Wi-Fi 6 Companion IC Scanner HAL Driver"
+
+config APP_SERVICE_FUSION
+    bool "9-DOF Extended Kalman Filter AHRS Fusion Service"
+    select APP_LIB_EKF
+
+config APP_SERVICE_STORAGE
+    bool "LittleFS Non-Volatile Telemetry Storage Service"
+
+config APP_LIB_MATH
+    bool "Matrix & Quaternion Linear Algebra Library"
+
+config APP_LIB_EKF
+    bool "7-State Quaternion Extended Kalman Filter Library"
+    select APP_LIB_MATH
+
+config APP_LIB_KALMAN
+    bool "1D Scalar Angle/Bias Kalman Filter Library"
+
+config APP_LIB_ATTITUDE
+    bool "Complementary Attitude Filter Library"
+
+endmenu
+
+menu "Application Thread & Timing Configurations"
 
 config APP_MAIN_THREAD_PRIORITY
-    int "Main Application Thread Priority"
-    default 5 if APP_PROFILE_ASSET_TRACKER || APP_PROFILE_ENV_MONITOR || APP_PROFILE_TRAVEL_HISTORY || APP_PROFILE_HW_TEST
+    int "Primary Worker / Control Thread Priority"
     default -10 if APP_PROFILE_AUTOPILOT
     default 5
     help
-      Define the execution priority of the main application thread.
-      Use negative values (cooperative threads) for time-critical profiles like Autopilot to prevent preemption.
+      Define the execution priority of the profile's worker/control thread.
+      Negative values denote cooperative threads for deterministic real-time loops.
 
 config APP_MAIN_THREAD_STACK_SIZE
-    int "Main Application Thread Stack Size"
+    int "Primary Worker / Control Thread Stack Size"
+    default 4096 if APP_PROFILE_HW_TEST || APP_PROFILE_ASSET_TRACKER
     default 2048
     help
-      Define stack size (in bytes) for the main application thread.
+      Stack size (in bytes) for dedicated application worker/control threads.
+
+config APP_HW_TEST_SERVER_HOST
+    string "Diagnostic TCP Server Hostname"
+    depends on APP_PROFILE_HW_TEST
+    default "s4.sytemonitor.co.uk"
+
+config APP_HW_TEST_SERVER_FALLBACK_IP
+    string "Diagnostic TCP Server Fallback IPv4"
+    depends on APP_PROFILE_HW_TEST
+    default "31.187.72.179"
+
+config APP_HW_TEST_SERVER_PORT
+    int "Diagnostic TCP Server Port"
+    depends on APP_PROFILE_HW_TEST
+    default 1200
+
+config APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
+    int "Inactivity Deep-Sleep Timeout (seconds)"
+    depends on APP_PROFILE_HW_TEST
+    default 60
 
 endmenu

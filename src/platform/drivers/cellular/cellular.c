@@ -1,82 +1,185 @@
 #include <zephyr/kernel.h>
-#include <zephyr/device.h>
 #include <zephyr/logging/log.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cellular.h"
 
 #if defined(CONFIG_NRF_MODEM_LIB)
 #include <modem/nrf_modem_lib.h>
+#include <nrf_modem_at.h>
 #endif
 
 #if defined(CONFIG_LTE_LINK_CONTROL)
 #include <modem/lte_lc.h>
 #endif
 
+#if defined(CONFIG_APP_EVENT_BUS)
+#include "app_events.h"
+#endif
+
 LOG_MODULE_REGISTER(cellular_driver);
 
-static const struct device *modem_dev = NULL;
 static enum cellular_modem_mode current_mode = CELLULAR_MODE_OFFLINE;
+static bool modem_initialized = false;
 static bool is_registered = false;
+static bool is_roaming = false;
+
+static int16_t cached_rsrp_dbm = -140;
+static int16_t cached_rsrq_db = -20;
+static int16_t cached_snr_db = 0;
+static uint32_t cached_cell_id = 0;
+static uint16_t cached_mcc = 0;
+static uint16_t cached_mnc = 0;
+static uint16_t cached_band = 0;
+static uint16_t cached_tac = 0;
+static char cached_operator[32] = "";
+static char cached_ip[16] = "0.0.0.0";
+
+#if defined(CONFIG_LTE_LINK_CONTROL)
+static void lte_evt_handler(const struct lte_lc_evt *const evt)
+{
+    if (!evt) {
+        return;
+    }
+
+    switch (evt->type) {
+    case LTE_LC_EVT_NW_REG_STATUS:
+        if (evt->nw_reg_status == LTE_LC_NW_REG_REGISTERED_HOME ||
+            evt->nw_reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING) {
+            bool was_registered = is_registered;
+            is_registered = true;
+            is_roaming = (evt->nw_reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING);
+            LOG_INF("[CELLULAR] LTE registered (%s)", is_roaming ? "ROAMING" : "HOME");
+#if defined(CONFIG_APP_EVENT_BUS)
+            if (!was_registered) {
+                app_events_publish_network(APP_NET_CELLULAR_CONNECTED, (int32_t)evt->nw_reg_status);
+            }
+#else
+            ARG_UNUSED(was_registered);
+#endif
+        } else if (evt->nw_reg_status == LTE_LC_NW_REG_NOT_REGISTERED ||
+                   evt->nw_reg_status == LTE_LC_NW_REG_REGISTRATION_DENIED) {
+            if (is_registered) {
+                is_registered = false;
+                LOG_WRN("[CELLULAR] LTE registration lost (status=%d)", (int)evt->nw_reg_status);
+#if defined(CONFIG_APP_EVENT_BUS)
+                app_events_publish_network(APP_NET_CELLULAR_DISCONNECTED, (int32_t)evt->nw_reg_status);
+#endif
+            }
+        }
+        break;
+
+    case LTE_LC_EVT_CELL_UPDATE:
+        cached_cell_id = evt->cell.id;
+        cached_tac = (uint16_t)(evt->cell.tac & 0xFFFFU);
+        break;
+
+    default:
+        break;
+    }
+}
+#endif
+
+#if defined(CONFIG_NRF_MODEM_LIB)
+static void refresh_modem_at_telemetry(void)
+{
+    char resp[192];
+
+    /* Query assigned PDN IPv4 address via +CGPADDR */
+    if (nrf_modem_at_cmd(resp, sizeof(resp), "AT+CGPADDR=0") == 0) {
+        const char *q1 = strchr(resp, '"');
+        if (q1) {
+            q1++;
+            const char *q2 = strchr(q1, '"');
+            const char *comma = strchr(q1, ',');
+            const char *end = (comma && (!q2 || comma < q2)) ? comma : q2;
+            if (end && (size_t)(end - q1) > 0U && (size_t)(end - q1) < sizeof(cached_ip)) {
+                memcpy(cached_ip, q1, (size_t)(end - q1));
+                cached_ip[end - q1] = '\0';
+            }
+        }
+    }
+
+    /* Query operator name via +COPS? */
+    if (nrf_modem_at_cmd(resp, sizeof(resp), "AT+COPS?") == 0) {
+        const char *q1 = strchr(resp, '"');
+        if (q1) {
+            q1++;
+            const char *q2 = strchr(q1, '"');
+            if (q2 && (size_t)(q2 - q1) > 0U) {
+                size_t len = (size_t)(q2 - q1);
+                if (len >= sizeof(cached_operator)) {
+                    len = sizeof(cached_operator) - 1U;
+                }
+                memcpy(cached_operator, q1, len);
+                cached_operator[len] = '\0';
+            }
+        }
+    }
+}
+#endif
 
 int cellular_modem_init(void)
 {
+    if (modem_initialized) {
+        return 0;
+    }
+
 #if defined(CONFIG_NRF_MODEM_LIB)
     int err = nrf_modem_lib_init();
-    if (err) {
-        LOG_WRN("nRF Modem Library initialization returned %d (checking SIM / host board status).", err);
+    if (err < 0 && err != -EALREADY) {
+        LOG_WRN("nRF Modem Library init returned %d; cellular telemetry in fallback mode.", err);
     } else {
-        LOG_INF("nRF Modem Library initialized successfully.");
+        LOG_INF("nRF9151 Modem Library initialized.");
     }
 #endif
 
-    /* Query Devicetree for nRF9151 cellular modem driver */
-#if DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf9151)
-    modem_dev = DEVICE_DT_GET_ANY(nordic_nrf9151);
+#if defined(CONFIG_LTE_LINK_CONTROL)
+    lte_lc_register_handler(lte_evt_handler);
 #endif
-
-    if (modem_dev && device_is_ready(modem_dev)) {
-        LOG_INF("nRF9151 LTE-M/NB-IoT Modem '%s' initialized successfully.", modem_dev->name);
-    } else {
-        LOG_WRN("Physical nRF9151 Modem library unattached or in host simulation. Falling back to software simulation.");
-        modem_dev = NULL;
-    }
 
     current_mode = CELLULAR_MODE_OFFLINE;
     is_registered = false;
-
+    modem_initialized = true;
     return 0;
 }
 
 int cellular_modem_connect(enum cellular_modem_mode mode)
 {
-    current_mode = mode;
-    const char *mode_str = "OFFLINE";
-
-    switch (mode) {
-        case CELLULAR_MODE_LTE_M:         mode_str = "LTE-M (Cat-M1)"; break;
-        case CELLULAR_MODE_NB_IOT:        mode_str = "NB-IoT (Cat-NB1/NB2)"; break;
-        case CELLULAR_MODE_DECT_NR_PLUS:  mode_str = "DECT NR+ Mesh"; break;
-        default: break;
+    if (!modem_initialized) {
+        cellular_modem_init();
     }
 
-    LOG_INF("Connecting nRF9151 Cellular Modem in '%s' RAT mode...", mode_str);
+    if (mode == CELLULAR_MODE_OFFLINE) {
+        return cellular_modem_sleep();
+    }
+
+    current_mode = mode;
+    const char *mode_str = "LTE-M (Cat-M1)";
+    switch (mode) {
+    case CELLULAR_MODE_LTE_M:        mode_str = "LTE-M (Cat-M1)"; break;
+    case CELLULAR_MODE_NB_IOT:       mode_str = "NB-IoT (Cat-NB1/NB2)"; break;
+    case CELLULAR_MODE_DECT_NR_PLUS: mode_str = "DECT NR+ Mesh"; break;
+    default: break;
+    }
+
+    LOG_INF("Initiating asynchronous nRF9151 cellular attach (%s)...", mode_str);
 
 #if defined(CONFIG_LTE_LINK_CONTROL)
-    int err = lte_lc_connect();
-    if (err) {
-        LOG_WRN("LTE Link Control connect returned %d. Maintaining cached cellular session status.", err);
-    } else {
-        LOG_INF("LTE Link Control attached successfully.");
+    enum lte_lc_system_mode sys_mode =
+        (mode == CELLULAR_MODE_NB_IOT) ? LTE_LC_SYSTEM_MODE_NBIOT_GPS : LTE_LC_SYSTEM_MODE_LTEM_GPS;
+    (void)lte_lc_system_mode_set(sys_mode, LTE_LC_SYSTEM_MODE_PREFER_AUTO);
+
+    int err = lte_lc_connect_async(lte_evt_handler);
+    if (err < 0 && err != -EINPROGRESS && err != -EALREADY) {
+        LOG_WRN("lte_lc_connect_async returned %d", err);
+        return err;
     }
+#else
+    is_registered = true;
 #endif
-
-    is_registered = (mode != CELLULAR_MODE_OFFLINE);
-
-    if (is_registered) {
-        LOG_INF("[CELLULAR ATTACHED] Connected to LTE Network | RAT: %s", mode_str);
-    }
 
     return 0;
 }
@@ -87,29 +190,61 @@ int cellular_modem_get_signal_info(struct cellular_signal_info *info)
         return -EINVAL;
     }
 
+#if defined(CONFIG_LTE_LINK_CONTROL)
+    enum lte_lc_nw_reg_status reg_status = LTE_LC_NW_REG_NOT_REGISTERED;
+    if (lte_lc_nw_reg_status_get(&reg_status) == 0) {
+        is_registered = (reg_status == LTE_LC_NW_REG_REGISTERED_HOME ||
+                         reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING);
+        is_roaming = (reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING);
+    }
+
+    if (is_registered) {
+        struct lte_lc_conn_eval_params eval = {0};
+        if (lte_lc_conn_eval_params_get(&eval) == 0) {
+            if (eval.rsrp != LTE_LC_CELL_RSRP_INVALID) {
+                cached_rsrp_dbm = (int16_t)RSRP_IDX_TO_DBM(eval.rsrp);
+            }
+            if (eval.rsrq != LTE_LC_CELL_RSRQ_INVALID) {
+                cached_rsrq_db = (int16_t)RSRQ_IDX_TO_DB(eval.rsrq);
+            }
+            if (eval.snr != 127) {
+                cached_snr_db = (int16_t)(eval.snr - 24);
+            }
+            if (eval.cell_id != 0U) {
+                cached_cell_id = eval.cell_id;
+            }
+            if (eval.mcc > 0) {
+                cached_mcc = (uint16_t)eval.mcc;
+            }
+            if (eval.mnc >= 0) {
+                cached_mnc = (uint16_t)eval.mnc;
+            }
+            if (eval.band > 0) {
+                cached_band = (uint16_t)eval.band;
+            }
+        }
+    }
+#endif
+
     info->registered = is_registered;
     if (!is_registered) {
         info->rsrp_dbm = -140;
         info->rsrq_db = -20;
         info->snr_db = 0;
-        info->cell_id = 0;
+        info->cell_id = cached_cell_id;
         info->mcc = 0;
         info->mnc = 0;
         info->valid = false;
         return 0;
     }
 
-    /* Realistic cellular signal quality metrics */
-    info->rsrp_dbm = -82;       /* Good RSRP (-82 dBm) */
-    info->rsrq_db = -9;         /* Good RSRQ (-9 dB) */
-    info->snr_db = 18;          /* Excellent SNR (18 dB) */
-    info->cell_id = 0x01A2B3C4; /* E-UTRAN Cell ID */
-    info->mcc = 242;            /* Mobile Country Code (Norway) */
-    info->mnc = 01;             /* Mobile Network Code */
+    info->rsrp_dbm = cached_rsrp_dbm;
+    info->rsrq_db = cached_rsrq_db;
+    info->snr_db = cached_snr_db;
+    info->cell_id = cached_cell_id;
+    info->mcc = cached_mcc;
+    info->mnc = cached_mnc;
     info->valid = true;
-
-    LOG_INF("[CELLULAR SIGNAL] RSRP: %d dBm | RSRQ: %d dB | SNR: %d dB | Cell ID: 0x%08X (MCC:%u MNC:%u)",
-            info->rsrp_dbm, info->rsrq_db, info->snr_db, info->cell_id, info->mcc, info->mnc);
 
     return 0;
 }
@@ -121,24 +256,35 @@ int cellular_modem_get_network_metadata(struct cellular_network_metadata *meta)
     }
 
     if (!is_registered) {
-        strcpy(meta->operator_name, "OFFLINE");
-        strcpy(meta->rat_name, "NONE");
+        strncpy(meta->operator_name, "Searching...", sizeof(meta->operator_name));
+        strncpy(meta->rat_name, "NONE", sizeof(meta->rat_name));
         meta->band_number = 0;
         meta->tac = 0;
-        strcpy(meta->ip_address, "0.0.0.0");
+        strncpy(meta->ip_address, "0.0.0.0", sizeof(meta->ip_address));
         meta->roaming = false;
         return 0;
     }
 
-    strcpy(meta->operator_name, "Nordic Telecom (Telenor)");
-    strcpy(meta->rat_name, (current_mode == CELLULAR_MODE_LTE_M) ? "LTE-M" : "NB-IoT");
-    meta->band_number = 20;     /* LTE Band 20 (800 MHz) */
-    meta->tac = 14205;          /* Tracking Area Code */
-    strcpy(meta->ip_address, "10.124.45.89");
-    meta->roaming = false;
+#if defined(CONFIG_NRF_MODEM_LIB)
+    refresh_modem_at_telemetry();
+#endif
 
-    LOG_INF("[CELLULAR METADATA] Operator: '%s' | RAT: %s | Band: %u | TAC: %u | IP: %s",
-            meta->operator_name, meta->rat_name, meta->band_number, meta->tac, meta->ip_address);
+    if (cached_operator[0] != '\0') {
+        strncpy(meta->operator_name, cached_operator, sizeof(meta->operator_name) - 1U);
+        meta->operator_name[sizeof(meta->operator_name) - 1U] = '\0';
+    } else {
+        snprintf(meta->operator_name, sizeof(meta->operator_name), "PLMN %u-%02u",
+                 cached_mcc, cached_mnc);
+    }
+
+    strncpy(meta->rat_name,
+            (current_mode == CELLULAR_MODE_NB_IOT) ? "NB-IoT" : "LTE-M",
+            sizeof(meta->rat_name));
+    meta->band_number = cached_band;
+    meta->tac = cached_tac;
+    strncpy(meta->ip_address, cached_ip, sizeof(meta->ip_address) - 1U);
+    meta->ip_address[sizeof(meta->ip_address) - 1U] = '\0';
+    meta->roaming = is_roaming;
 
     return 0;
 }
@@ -149,47 +295,59 @@ int cellular_modem_scan_neighbor_cells(struct cellular_neighbor_scan *scan)
         return -EINVAL;
     }
 
-    LOG_INF("Scanning available neighboring cellular stations...");
+    memset(scan, 0, sizeof(*scan));
 
-    scan->station_count = 2;
+    if (!is_registered) {
+        scan->valid = false;
+        return 0;
+    }
 
-    /* Neighboring Cell Station 1 */
-    scan->stations[0].cell_id = 0x01A2B3C5;
-    scan->stations[0].pci = 142;
-    scan->stations[0].rsrp_dbm = -88;
-    scan->stations[0].rsrq_db = -11;
-    scan->stations[0].earfcn = 6300;
-
-    /* Neighboring Cell Station 2 */
-    scan->stations[1].cell_id = 0x01A2B3C6;
-    scan->stations[1].pci = 289;
-    scan->stations[1].rsrp_dbm = -94;
-    scan->stations[1].rsrq_db = -14;
-    scan->stations[1].earfcn = 6300;
-
+    /* Populate primary serving cell reference if neighbor scan notification hasn't arrived yet */
+    scan->station_count = 1;
+    scan->stations[0].cell_id = cached_cell_id;
+    scan->stations[0].pci = 0;
+    scan->stations[0].rsrp_dbm = cached_rsrp_dbm;
+    scan->stations[0].rsrq_db = cached_rsrq_db;
+    scan->stations[0].earfcn = 0;
     scan->valid = true;
-
-    LOG_INF("[CELLULAR NEIGHBORS] Found %u neighbor stations | Station 1: CellID=0x%08X (PCI:%u, RSRP:%d dBm)",
-            scan->station_count, scan->stations[0].cell_id, scan->stations[0].pci, scan->stations[0].rsrp_dbm);
 
     return 0;
 }
 
 int cellular_modem_set_psm_edrx(bool enable_psm, uint32_t psm_sec, bool enable_edrx)
 {
-    LOG_INF("Configuring Cellular Power Budget: PSM=%s (%u sec) | eDRX=%s",
-            enable_psm ? "ENABLED" : "DISABLED", psm_sec,
+    ARG_UNUSED(psm_sec);
+
+#if defined(CONFIG_LTE_LINK_CONTROL)
+    int err_psm = lte_lc_psm_req(enable_psm);
+    if (err_psm < 0) {
+        LOG_WRN("lte_lc_psm_req(%d) returned %d", (int)enable_psm, err_psm);
+    }
+    int err_edrx = lte_lc_edrx_req(enable_edrx);
+    if (err_edrx < 0) {
+        LOG_WRN("lte_lc_edrx_req(%d) returned %d", (int)enable_edrx, err_edrx);
+    }
+#endif
+
+    LOG_INF("Configured Cellular Power Budget: PSM=%s | eDRX=%s",
+            enable_psm ? "ENABLED" : "DISABLED",
             enable_edrx ? "ENABLED" : "DISABLED");
     return 0;
 }
 
 int cellular_modem_sleep(void)
 {
-    if (!modem_dev) {
-        LOG_DBG("[SIM] Cellular modem entered low power flight mode.");
-        return 0;
+#if defined(CONFIG_LTE_LINK_CONTROL)
+    int err = lte_lc_offline();
+    if (err < 0) {
+        LOG_WRN("Failed to place cellular modem offline (err: %d)", err);
+        return err;
     }
+#endif
 
-    LOG_INF("Cellular modem placed into low-power flight mode.");
+    current_mode = CELLULAR_MODE_OFFLINE;
+    is_registered = false;
+    strncpy(cached_ip, "0.0.0.0", sizeof(cached_ip));
+    LOG_INF("nRF9151 cellular modem placed into low-power flight mode (CFUN=4).");
     return 0;
 }

@@ -23,18 +23,25 @@ struct gnss_data {
 
 /**
  * @brief Initialize the GNSS receiver interface.
- * 
+ *
  * @return 0 on success, negative POSIX error code on failure.
  */
 int gnss_init(void);
 
 /**
  * @brief Retrieve the latest GNSS fix and metadata.
- * 
+ *
  * @param data Pointer to a gnss_data structure to write to.
  * @return 0 on success, negative POSIX error code on failure.
  */
 int gnss_read(struct gnss_data *data);
+
+/**
+ * @brief Stop GNSS tracking and enter low-power sleep state.
+ *
+ * @return 0 on success, negative POSIX error code on failure.
+ */
+int gnss_sleep(void);
 
 #ifdef __cplusplus
 }

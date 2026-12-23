@@ -7,44 +7,30 @@
 
 LOG_MODULE_REGISTER(ekf_fusion_service);
 
-#define M_PI_F 3.14159265358979323846f
+#define M_PI_F     3.14159265358979323846f
+#define DEG_TO_RAD (M_PI_F / 180.0f)
+#define RAD_TO_DEG (180.0f / M_PI_F)
 
-/* EKF Process Noise Covariance Q weights */
-static const float Q_QUAT = 1e-4f;
-static const float Q_BIAS = 1e-6f;
-
-/* EKF Measurement Noise Covariance R weights */
-static const float R_ACCEL = 0.05f;
-static const float R_MAG   = 0.10f;
-
-static void update_euler_angles(struct ekf_state *state)
+static void sync_public_state(struct ekf_state *state)
 {
-    float q0 = state->q[0];
-    float q1 = state->q[1];
-    float q2 = state->q[2];
-    float q3 = state->q[3];
+    state->q[0] = state->core.q.q0;
+    state->q[1] = state->core.q.q1;
+    state->q[2] = state->core.q.q2;
+    state->q[3] = state->core.q.q3;
 
-    /* Roll angle phi (rotation around X) */
-    float sinr_cosp = 2.0f * (q0 * q1 + q2 * q3);
-    float cosr_cosp = 1.0f - 2.0f * (q1 * q1 + q2 * q2);
-    state->roll_deg = atan2f(sinr_cosp, cosr_cosp) * (180.0f / M_PI_F);
+    state->gyro_bias[0] = state->core.gyro_bias[0];
+    state->gyro_bias[1] = state->core.gyro_bias[1];
+    state->gyro_bias[2] = state->core.gyro_bias[2];
 
-    /* Pitch angle theta (rotation around Y) */
-    float sinp = 2.0f * (q0 * q2 - q3 * q1);
-    if (fabsf(sinp) >= 1.0f) {
-        state->pitch_deg = copysignf(90.0f, sinp);
-    } else {
-        state->pitch_deg = asinf(sinp) * (180.0f / M_PI_F);
+    float r = 0.0f, p = 0.0f, y = 0.0f;
+    ekf_get_attitude(&state->core, &r, &p, &y);
+    if (y < 0.0f) {
+        y += 360.0f;
     }
 
-    /* Yaw / Compass Heading angle psi (rotation around Z) */
-    float siny_cosp = 2.0f * (q0 * q3 + q1 * q2);
-    float cosy_cosp = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-    float yaw = atan2f(siny_cosp, cosy_cosp) * (180.0f / M_PI_F);
-    if (yaw < 0.0f) {
-        yaw += 360.0f;
-    }
-    state->yaw_deg = yaw;
+    state->roll_deg = r;
+    state->pitch_deg = p;
+    state->yaw_deg = y;
 }
 
 int ekf_fusion_init(struct ekf_state *state)
@@ -53,31 +39,20 @@ int ekf_fusion_init(struct ekf_state *state)
         return -EINVAL;
     }
 
-    memset(state, 0, sizeof(struct ekf_state));
+    memset(state, 0, sizeof(*state));
 
-    /* Initial Quaternion q = [1, 0, 0, 0] (Identity rotation) */
-    state->q[0] = 1.0f;
-    state->q[1] = 0.0f;
-    state->q[2] = 0.0f;
-    state->q[3] = 0.0f;
+    struct ekf_config cfg = {
+        .q_gyro = 1e-4f,
+        .q_gyro_bias = 1e-6f,
+        .r_accel = 2e-2f,
+        .r_yaw = 5e-2f,
+    };
 
-    /* Zero initial gyro bias estimation */
-    state->gyro_bias[0] = 0.0f;
-    state->gyro_bias[1] = 0.0f;
-    state->gyro_bias[2] = 0.0f;
-
-    /* Initialize Error Covariance Matrix P0 */
-    for (int i = 0; i < 4; i++) {
-        state->cov_P[i][i] = 1e-3f;
-    }
-    for (int i = 4; i < 7; i++) {
-        state->cov_P[i][i] = 1e-4f;
-    }
-
-    update_euler_angles(state);
+    ekf_init(&state->core, &cfg, 0.0f, 0.0f, 0.0f);
+    sync_public_state(state);
     state->initialized = true;
 
-    LOG_INF("Extended Kalman Filter (EKF) 9-DOF AHRS library initialized cleanly.");
+    LOG_INF("9-DOF EKF AHRS service initialized (7-state Jacobian + tilt-compensated compass).");
     return 0;
 }
 
@@ -87,49 +62,9 @@ int ekf_fusion_predict(struct ekf_state *state, float gyro_x, float gyro_y, floa
         return -EINVAL;
     }
 
-    /* Subtract estimated gyro zero-rate bias */
-    float wx = gyro_x - state->gyro_bias[0];
-    float wy = gyro_y - state->gyro_bias[1];
-    float wz = gyro_z - state->gyro_bias[2];
-
-    /* Quaternion Kinematics: q_dot = 0.5 * q (x) omega */
-    float q0 = state->q[0];
-    float q1 = state->q[1];
-    float q2 = state->q[2];
-    float q3 = state->q[3];
-
-    float dq0 = 0.5f * (-q1 * wx - q2 * wy - q3 * wz);
-    float dq1 = 0.5f * ( q0 * wx + q2 * wz - q3 * wy);
-    float dq2 = 0.5f * ( q0 * wy - q1 * wz + q3 * wx);
-    float dq3 = 0.5f * ( q0 * wz + q1 * wy - q2 * wx);
-
-    /* Integrate state vector */
-    state->q[0] += dq0 * dt;
-    state->q[1] += dq1 * dt;
-    state->q[2] += dq2 * dt;
-    state->q[3] += dq3 * dt;
-
-    /* Normalize Quaternion to preserve unit length ||q|| = 1 */
-    float norm = sqrtf(state->q[0] * state->q[0] +
-                       state->q[1] * state->q[1] +
-                       state->q[2] * state->q[2] +
-                       state->q[3] * state->q[3]);
-    if (norm > 0.0001f) {
-        state->q[0] /= norm;
-        state->q[1] /= norm;
-        state->q[2] /= norm;
-        state->q[3] /= norm;
-    }
-
-    /* Add Process Covariance Q */
-    for (int i = 0; i < 4; i++) {
-        state->cov_P[i][i] += Q_QUAT * dt;
-    }
-    for (int i = 4; i < 7; i++) {
-        state->cov_P[i][i] += Q_BIAS * dt;
-    }
-
-    update_euler_angles(state);
+    const float gyro_rad[3] = {gyro_x, gyro_y, gyro_z};
+    ekf_predict(&state->core, gyro_rad, dt);
+    sync_public_state(state);
     return 0;
 }
 
@@ -140,65 +75,42 @@ int ekf_fusion_update(struct ekf_state *state, float accel_x, float accel_y, flo
         return -EINVAL;
     }
 
-    /* Normalize Accelerometer vector */
+    /* Normalize acceleration vector to ~1g units so both m/s^2 and g inputs work cleanly */
     float a_norm = sqrtf(accel_x * accel_x + accel_y * accel_y + accel_z * accel_z);
-    if (a_norm < 0.001f) {
-        return -EINVAL;
+    if (a_norm > 1e-3f) {
+        /* If passed in m/s^2 (~9.81), scale to g so ekf_update_accel's 0.85..1.15g gate works */
+        float scale = (a_norm > 4.5f) ? (1.0f / 9.80665f) : 1.0f;
+        const float accel_g[3] = {
+            accel_x * scale,
+            accel_y * scale,
+            accel_z * scale
+        };
+        (void)ekf_update_accel(&state->core, accel_g);
     }
-    float ax = accel_x / a_norm;
-    float ay = accel_y / a_norm;
-    float az = accel_z / a_norm;
 
-    /* Normalize Magnetometer vector */
+    /* Tilt-compensated 3D magnetometer heading update */
     float m_norm = sqrtf(mag_x * mag_x + mag_y * mag_y + mag_z * mag_z);
-    if (m_norm < 0.001f) {
-        return -EINVAL;
-    }
-    float mx = mag_x / m_norm;
-    float my = mag_y / m_norm;
-    float mz = mag_z / m_norm;
+    if (m_norm > 1e-3f) {
+        float mx = mag_x / m_norm;
+        float my = mag_y / m_norm;
+        float mz = mag_z / m_norm;
 
-    float q0 = state->q[0];
-    float q1 = state->q[1];
-    float q2 = state->q[2];
-    float q3 = state->q[3];
+        float r_deg = 0.0f, p_deg = 0.0f, y_deg = 0.0f;
+        ekf_get_attitude(&state->core, &r_deg, &p_deg, &y_deg);
 
-    /* Predicted gravity vector direction from quaternion state */
-    float vx = 2.0f * (q1 * q3 - q0 * q2);
-    float vy = 2.0f * (q0 * q1 + q2 * q3);
-    float vz = q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3;
+        float phi = r_deg * DEG_TO_RAD;
+        float theta = p_deg * DEG_TO_RAD;
 
-    /* Innovation error (measurement residual) for accelerometer */
-    float err_ax = ax - vx;
-    float err_ay = ay - vy;
-    float err_az = az - vz;
+        float b_xh = mx * cosf(theta) + my * sinf(phi) * sinf(theta) + mz * cosf(phi) * sinf(theta);
+        float b_yh = my * cosf(phi) - mz * sinf(phi);
 
-    /* Complementary Kalman gain weighting alpha */
-    const float alpha = 0.08f;
-    state->q[0] += alpha * (err_ax * q2 - err_ay * q1);
-    state->q[1] += alpha * (err_ax * q3 + err_az * q1);
-    state->q[2] += alpha * (err_ay * q3 + err_az * q2);
-    state->q[3] += alpha * (err_ax * q0 + err_ay * q3);
-
-    /* Magnetometer yaw correction */
-    float mag_heading = atan2f(my, mx) * (180.0f / M_PI_F);
-    if (mag_heading < 0.0f) mag_heading += 360.0f;
-
-    /* Normalize updated quaternion */
-    float norm = sqrtf(state->q[0] * state->q[0] +
-                       state->q[1] * state->q[1] +
-                       state->q[2] * state->q[2] +
-                       state->q[3] * state->q[3]);
-    if (norm > 0.0001f) {
-        state->q[0] /= norm;
-        state->q[1] /= norm;
-        state->q[2] /= norm;
-        state->q[3] /= norm;
+        float yaw_meas_deg = atan2f(-b_yh, b_xh) * RAD_TO_DEG;
+        (void)ekf_update_yaw(&state->core, yaw_meas_deg);
     }
 
-    update_euler_angles(state);
+    sync_public_state(state);
 
-    LOG_DBG("[EKF FUSED] Roll: %.2f° | Pitch: %.2f° | Yaw/Heading: %.2f°",
+    LOG_DBG("[EKF FUSED] Roll: %.2f deg | Pitch: %.2f deg | Yaw: %.2f deg",
             (double)state->roll_deg, (double)state->pitch_deg, (double)state->yaw_deg);
 
     return 0;
