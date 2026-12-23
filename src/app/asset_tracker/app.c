@@ -14,6 +14,7 @@
 #include "wifi_scan.h"
 #include "cellular.h"
 #include "ekf_fusion.h"
+#include "crypto_layer.h"
 
 LOG_MODULE_REGISTER(app_asset_tracker);
 
@@ -160,6 +161,7 @@ int app_init(void)
     LOG_INF("Initializing Asset Tracker Profile...");
 
     (void)ekf_fusion_init(&ekf_filter);
+    (void)crypto_layer_init();
     (void)cellular_modem_init();
     (void)cellular_modem_set_psm_edrx(true, 86400, true);
     (void)cellular_modem_connect(CELLULAR_MODE_LTE_M);

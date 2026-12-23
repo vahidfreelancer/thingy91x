@@ -13,6 +13,7 @@
   - `events/`: NCS `app_event_manager` bus backed by a static `k_mem_slab` allocator (`app_button_event`, `app_sensor_alert_event`, `app_network_event`).
   - `fusion/`: 9-DOF AHRS service wrapping the 7-state Jacobian EKF with tilt-compensated BMM350 compass heading.
   - `storage/`: LittleFS non-volatile storage service (`littlefs_storage` Partition Manager integration).
+  - `crypto/`: Memory-efficient, power-optimal Cryptography Software Layer (`crypto_layer`) accelerated by nRF9151 ARM TrustZone CryptoCell-310 via TF-M PSA (ChaCha20-256 stream, in-place, and framed TCP/UDP socket packets + optional ChaCha20-Poly1305 AEAD).
 - `src/platform/drivers/`: Hardware Abstraction Layer (HAL) drivers for BME688 (`environment`), BMM350 (`magnetometer`), ADXL367 (`high_g`), BMI270 (`imu`), nPM1300 (`pmic`), PWM/GPIO RGB LEDs (`led`), debounced GPIO buttons (`buttons`), nRF7002 (`wifi_scan`), and nRF9151 (`cellular`, `gnss`).
 - `src/libraries/`: Standalone math (`matrix`, `quaternion`) and estimation (`ekf`, `kalman`, `attitude`) libraries.
 - `src/configs/`: Optional Kconfig overlays (`development.conf`, `production.conf`, `testing.conf`, `travel_history.conf`).

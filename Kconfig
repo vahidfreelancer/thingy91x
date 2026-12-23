@@ -30,6 +30,7 @@ config APP_PROFILE_ASSET_TRACKER
     select APP_DRIVER_WIFI_SCAN
     select APP_DRIVER_CELLULAR
     select APP_SERVICE_FUSION
+    select APP_SERVICE_CRYPTO
     help
       Compiles the long-life asset tracking application utilizing low-power
       LTE-M/NB-IoT, Wi-Fi LBS scanning, 9-DOF EKF fusion, and impact sensing.
@@ -78,6 +79,7 @@ config APP_PROFILE_HW_TEST
     select APP_DRIVER_WIFI_SCAN
     select APP_DRIVER_CELLULAR
     select APP_SERVICE_FUSION
+    select APP_SERVICE_CRYPTO
     help
       Compiles the command-responsive hardware diagnostic test suite connecting
       over cellular TCP upon button press with 60s inactivity deep sleep.
@@ -131,6 +133,37 @@ config APP_SERVICE_FUSION
 
 config APP_SERVICE_STORAGE
     bool "LittleFS Non-Volatile Telemetry Storage Service"
+
+config APP_SERVICE_CRYPTO
+    bool "Hardware-Accelerated Cryptography Software Layer (nRF9151 CC310 / PSA)"
+    select NRF_SECURITY
+    select MBEDTLS_PSA_CRYPTO_C
+    select PSA_CRYPTO_DRIVER_CC3XX
+    select PSA_WANT_GENERATE_RANDOM
+    select PSA_WANT_KEY_TYPE_CHACHA20
+    select PSA_WANT_ALG_STREAM_CIPHER
+    help
+      Enable the memory-efficient, power-optimal Cryptography Layer accelerated
+      by the nRF9151 ARM TrustZone CryptoCell-310 hardware engine via TF-M PSA.
+      Provides ChaCha20-256 stream, in-place, and packet-framed encryption for
+      TCP and UDP socket communications.
+
+config APP_CRYPTO_CHACHA20_POLY1305
+    bool "ChaCha20-256-Poly1305 AEAD Socket Packet Authentication"
+    depends on APP_SERVICE_CRYPTO
+    default y
+    select PSA_WANT_ALG_CHACHA20_POLY1305
+    help
+      Also enable RFC 8439 ChaCha20-256-Poly1305 AEAD (128-bit MAC tag + AAD)
+      for authenticated tamper-resistant UDP/TCP socket packets.
+
+config APP_CRYPTO_SELFTEST_ON_INIT
+    bool "Run ChaCha20-256 Hardware Known-Answer Self-Test on Init"
+    depends on APP_SERVICE_CRYPTO
+    default y
+    help
+      Verify CryptoCell-310 ChaCha20-256 keystream output against IETF RFC 8439
+      test vectors during crypto_layer_init().
 
 config APP_LIB_MATH
     bool "Matrix & Quaternion Linear Algebra Library"

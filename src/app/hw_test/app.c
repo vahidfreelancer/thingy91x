@@ -20,6 +20,7 @@
 #include "wifi_scan.h"
 #include "cellular.h"
 #include "ekf_fusion.h"
+#include "crypto_layer.h"
 
 LOG_MODULE_REGISTER(app_hw_test);
 
@@ -344,6 +345,23 @@ static void process_json_command(const char *cmd_json, char *resp_buf, size_t ma
             cell_info.rsrp_dbm, cell_info.rsrq_db, cell_info.snr_db, cell_info.cell_id,
             cell_meta.operator_name, cell_meta.rat_name, cell_meta.band_number, cell_meta.tac, cell_meta.ip_address,
             cell_neighbors.station_count, cell_neighbors.stations[0].cell_id, cell_neighbors.stations[0].rsrp_dbm);
+    } else if (strstr(cmd_json, "GET_CRYPTO_TEST")) {
+        struct crypto_chacha20_diag crypto_diag = {0};
+        int c_err = crypto_chacha20_selftest(&crypto_diag);
+
+        snprintf(resp_buf, max_len,
+            "{\"status\":\"%s\",\"cmd\":\"GET_CRYPTO_TEST\",\"data\":{"
+            "\"cipher\":\"ChaCha20-256\",\"key_bits\":256,\"nonce_bits\":96,"
+            "\"hw_accelerator\":\"%s\","
+            "\"kat_passed\":%s,\"inplace_passed\":%s,\"packet_framing_passed\":%s,"
+            "\"elapsed_us\":%u"
+            "}}\n",
+            (c_err == 0) ? "SUCCESS" : "ERROR",
+            crypto_diag.hw_cc310_active ? "nRF9151_CryptoCell-310" : "PSA_Software",
+            crypto_diag.kat_passed ? "true" : "false",
+            crypto_diag.inplace_passed ? "true" : "false",
+            crypto_diag.packet_passed ? "true" : "false",
+            crypto_diag.elapsed_us);
     } else {
         /* Refresh all sensors before serializing combined summary */
         (void)env_sensor_read(&env_data);
@@ -585,6 +603,7 @@ int app_init(void)
     (void)cellular_modem_init();
     (void)cellular_modem_connect(CELLULAR_MODE_LTE_M);
     (void)ekf_fusion_init(&ekf_filter);
+    (void)crypto_layer_init();
 
     last_activity_timestamp = k_uptime_get();
     last_ekf_timestamp = last_activity_timestamp;

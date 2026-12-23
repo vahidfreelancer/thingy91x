@@ -14,3 +14,8 @@ if(CONFIG_APP_SERVICE_STORAGE)
     target_sources(app PRIVATE storage/storage.c)
     target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/storage)
 endif()
+
+if(CONFIG_APP_SERVICE_CRYPTO)
+    target_sources(app PRIVATE crypto/crypto_layer.c)
+    target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+endif()
