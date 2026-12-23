@@ -83,6 +83,48 @@ static void lte_evt_handler(const struct lte_lc_evt *const evt)
 #endif
 
 #if defined(CONFIG_NRF_MODEM_LIB)
+static void refresh_modem_signal_at(void)
+{
+    int rsrq_idx = 255;
+    int rsrp_idx = 255;
+
+    /* 3GPP TS 27.007 +CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp> */
+    if (nrf_modem_at_scanf("AT+CESQ",
+                           "+CESQ: %*d,%*d,%*d,%*d,%d,%d",
+                           &rsrq_idx, &rsrp_idx) == 2) {
+        if (rsrp_idx >= 0 && rsrp_idx <= 97) {
+            cached_rsrp_dbm = (int16_t)(rsrp_idx - 141);
+        }
+        if (rsrq_idx >= -30 && rsrq_idx <= 46) {
+            cached_rsrq_db = (int16_t)((rsrq_idx / 2) - 20);
+        }
+    }
+
+    int reg_stat = 0, act = 0, band = 0, rsrp_xm = 255, snr_xm = 127;
+    char plmn_str[16] = "";
+    /* Nordic %XMONITOR: <reg>,<full>,<short>,<plmn>,<tac>,<AcT>,<band>,<cell_id>,<pci>,<earfcn>,<rsrp>,<snr> */
+    if (nrf_modem_at_scanf("AT%XMONITOR",
+                           "%%XMONITOR: %d,%*[^,],%*[^,],\"%15[^\"]\",%*[^,],%d,%d,%*[^,],%*d,%*d,%d,%d",
+                           &reg_stat, plmn_str, &act, &band, &rsrp_xm, &snr_xm) >= 4) {
+        ARG_UNUSED(reg_stat);
+        ARG_UNUSED(act);
+        if (band > 0) {
+            cached_band = (uint16_t)band;
+        }
+        if (rsrp_xm >= 0 && rsrp_xm <= 97) {
+            cached_rsrp_dbm = (int16_t)(rsrp_xm - 141);
+        }
+        if (snr_xm >= 0 && snr_xm <= 49) {
+            cached_snr_db = (int16_t)(snr_xm - 24);
+        }
+        if (strlen(plmn_str) >= 5U) {
+            char mcc_buf[4] = {plmn_str[0], plmn_str[1], plmn_str[2], '\0'};
+            cached_mcc = (uint16_t)atoi(mcc_buf);
+            cached_mnc = (uint16_t)atoi(&plmn_str[3]);
+        }
+    }
+}
+
 static void refresh_modem_at_telemetry(void)
 {
     char resp[192];
@@ -197,32 +239,11 @@ int cellular_modem_get_signal_info(struct cellular_signal_info *info)
                          reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING);
         is_roaming = (reg_status == LTE_LC_NW_REG_REGISTERED_ROAMING);
     }
+#endif
 
+#if defined(CONFIG_NRF_MODEM_LIB)
     if (is_registered) {
-        struct lte_lc_conn_eval_params eval = {0};
-        if (lte_lc_conn_eval_params_get(&eval) == 0) {
-            if (eval.rsrp != LTE_LC_CELL_RSRP_INVALID) {
-                cached_rsrp_dbm = (int16_t)RSRP_IDX_TO_DBM(eval.rsrp);
-            }
-            if (eval.rsrq != LTE_LC_CELL_RSRQ_INVALID) {
-                cached_rsrq_db = (int16_t)RSRQ_IDX_TO_DB(eval.rsrq);
-            }
-            if (eval.snr != 127) {
-                cached_snr_db = (int16_t)(eval.snr - 24);
-            }
-            if (eval.cell_id != 0U) {
-                cached_cell_id = eval.cell_id;
-            }
-            if (eval.mcc > 0) {
-                cached_mcc = (uint16_t)eval.mcc;
-            }
-            if (eval.mnc >= 0) {
-                cached_mnc = (uint16_t)eval.mnc;
-            }
-            if (eval.band > 0) {
-                cached_band = (uint16_t)eval.band;
-            }
-        }
+        refresh_modem_signal_at();
     }
 #endif
 
@@ -318,15 +339,22 @@ int cellular_modem_set_psm_edrx(bool enable_psm, uint32_t psm_sec, bool enable_e
 {
     ARG_UNUSED(psm_sec);
 
-#if defined(CONFIG_LTE_LINK_CONTROL)
+#if defined(CONFIG_LTE_LINK_CONTROL) && defined(CONFIG_LTE_LC_PSM_MODULE)
     int err_psm = lte_lc_psm_req(enable_psm);
     if (err_psm < 0) {
         LOG_WRN("lte_lc_psm_req(%d) returned %d", (int)enable_psm, err_psm);
     }
+#elif defined(CONFIG_NRF_MODEM_LIB)
+    (void)nrf_modem_at_printf("AT+CPSMS=%d", enable_psm ? 1 : 0);
+#endif
+
+#if defined(CONFIG_LTE_LINK_CONTROL) && defined(CONFIG_LTE_LC_EDRX_MODULE)
     int err_edrx = lte_lc_edrx_req(enable_edrx);
     if (err_edrx < 0) {
         LOG_WRN("lte_lc_edrx_req(%d) returned %d", (int)enable_edrx, err_edrx);
     }
+#elif defined(CONFIG_NRF_MODEM_LIB)
+    (void)nrf_modem_at_printf("AT+CEDRXS=%d", enable_edrx ? 1 : 0);
 #endif
 
     LOG_INF("Configured Cellular Power Budget: PSM=%s | eDRX=%s",

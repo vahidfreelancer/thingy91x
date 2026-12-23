@@ -103,14 +103,9 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 
 int wifi_scan_init(void)
 {
-#if DT_NODE_HAS_STATUS(DT_NODELABEL(nrf70), okay)
-    wifi_dev = DEVICE_DT_GET(DT_NODELABEL(nrf70));
-#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf7002_spi)
-    wifi_dev = DEVICE_DT_GET_ANY(nordic_nrf7002_spi);
-#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf7000_spi)
-    wifi_dev = DEVICE_DT_GET_ANY(nordic_nrf7000_spi);
-#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_wlan)
-    wifi_dev = DEVICE_DT_GET_ANY(nordic_wlan);
+#if defined(CONFIG_NET_L2_WIFI_MGMT) || defined(CONFIG_WIFI)
+    struct net_if *iface = get_wifi_iface();
+    wifi_dev = iface ? net_if_get_device(iface) : NULL;
 #endif
 
     if (wifi_dev && device_is_ready(wifi_dev)) {
