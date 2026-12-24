@@ -64,7 +64,7 @@
 #define INACTIVITY_TIMEOUT_SEC           60
 #endif
 
-#define JSON_BUFFER_SIZE                 1024
+#define JSON_BUFFER_SIZE                 1280
 #define HEARTBEAT_INTERVAL_MS            1000
 #define TCP_POLL_INTERVAL_MS             200
 

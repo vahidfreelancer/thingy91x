@@ -19,7 +19,7 @@
 LOG_MODULE_REGISTER(wifi_scan_driver);
 
 #define WIFI_MAX_STORED_APS   8
-#define WIFI_SCAN_TIMEOUT_MS  6000
+#define WIFI_SCAN_TIMEOUT_MS  15000
 
 #if defined(CONFIG_NET_L2_WIFI_MGMT) || defined(CONFIG_WIFI)
 static struct net_mgmt_event_callback wifi_mgmt_cb;
@@ -41,10 +41,26 @@ static bool scan_completed = false;
 #if defined(CONFIG_NET_L2_WIFI_MGMT) || defined(CONFIG_WIFI)
 static struct net_if *get_wifi_iface(void)
 {
-    struct net_if *iface = net_if_get_first_wifi();
+    struct net_if *iface = NULL;
+
+    if (wifi_dev && device_is_ready(wifi_dev)) {
+        iface = net_if_lookup_by_dev(wifi_dev);
+        if (!iface) {
+            LOG_WRN("Failed to look up net_if for Wi-Fi device %s", wifi_dev->name);
+        }
+    }
+
+    if (!iface) {
+        iface = net_if_get_first_wifi();
+    }
+
     if (!iface) {
         iface = net_if_get_default();
+        if (iface) {
+            LOG_WRN("Falling back to default net_if: %p", (void *)iface);
+        }
     }
+
     return iface;
 }
 
@@ -78,7 +94,7 @@ static void handle_wifi_scan_result(struct net_mgmt_event_callback *cb)
 }
 
 static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
-                                    uint32_t mgmt_event,
+                                    uint64_t mgmt_event,
                                     struct net_if *iface)
 {
     ARG_UNUSED(iface);
@@ -103,15 +119,31 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 
 int wifi_scan_init(void)
 {
+#if defined(CONFIG_WIFI_NRF70)
+#if DT_HAS_CHOSEN(zephyr_wifi)
+    wifi_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_wifi));
+#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_wlan)
+    wifi_dev = DEVICE_DT_GET_ANY(nordic_wlan);
+#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf70)
+    wifi_dev = DEVICE_DT_GET_ANY(nordic_nrf70);
+#elif DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf7002)
+    wifi_dev = DEVICE_DT_GET_ANY(nordic_nrf7002);
+#endif
+#endif /* CONFIG_WIFI_NRF70 */
+
 #if defined(CONFIG_NET_L2_WIFI_MGMT) || defined(CONFIG_WIFI)
-    struct net_if *iface = get_wifi_iface();
-    wifi_dev = iface ? net_if_get_device(iface) : NULL;
+    if (!wifi_dev) {
+        struct net_if *iface = net_if_get_first_wifi();
+        wifi_dev = iface ? net_if_get_device(iface) : NULL;
+    }
 #endif
 
-    if (wifi_dev && device_is_ready(wifi_dev)) {
-        LOG_INF("nRF7002 Wi-Fi 6 Companion IC '%s' initialized.", wifi_dev->name);
+    if (wifi_dev == NULL) {
+        LOG_ERR("nRF7002 Wi-Fi device not found in devicetree!");
+    } else if (!device_is_ready(wifi_dev)) {
+        LOG_ERR("nRF7002 Wi-Fi device '%s' is not ready!", wifi_dev->name);
     } else {
-        LOG_INF("nRF7002 Wi-Fi management interface initialized.");
+        LOG_INF("nRF7002 Wi-Fi 6 Companion IC '%s' initialized successfully.", wifi_dev->name);
     }
 
 #if defined(CONFIG_NET_L2_WIFI_MGMT) || defined(CONFIG_WIFI)

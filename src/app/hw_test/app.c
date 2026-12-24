@@ -30,6 +30,8 @@ LOG_MODULE_REGISTER(app_hw_test);
 
 static struct k_work_delayable heartbeat_work;
 static struct k_work_delayable tcp_service_work;
+static struct k_work_q app_work_q;
+static K_THREAD_STACK_DEFINE(app_work_q_stack, APP_MAIN_THREAD_STACK_SIZE);
 
 static int client_fd = -1;
 static bool socket_active = false;
@@ -302,7 +304,7 @@ static void process_json_command(const char *cmd_json, char *resp_buf, size_t ma
                 "\"ap_count\":0,\"message\":\"No Wi-Fi SSIDs in range\""
                 "}}\n");
         } else {
-            char ap_list_buf[512] = "";
+            char ap_list_buf[768] = "";
             size_t offset = 0U;
             for (uint32_t i = 0U; i < wifi_data.ap_count && i < 5U; i++) {
                 if (offset + 1U >= sizeof(ap_list_buf)) {
@@ -514,7 +516,7 @@ static void tcp_service_work_handler(struct k_work *work)
             return;
         }
 
-        k_work_reschedule(&tcp_service_work, K_MSEC(TCP_POLL_INTERVAL_MS));
+        k_work_reschedule_for_queue(&app_work_q, &tcp_service_work, K_MSEC(TCP_POLL_INTERVAL_MS));
     }
 }
 
@@ -576,7 +578,7 @@ static bool hw_test_event_handler(const struct app_event_header *aeh)
         last_activity_timestamp = k_uptime_get();
         set_hw_test_led_state(HW_STATE_CONNECTING_TCP);
         connecting_requested = true;
-        k_work_reschedule(&tcp_service_work, K_NO_WAIT);
+        k_work_reschedule_for_queue(&app_work_q, &tcp_service_work, K_NO_WAIT);
         return false;
     }
 
@@ -609,6 +611,12 @@ int app_init(void)
     last_ekf_timestamp = last_activity_timestamp;
 
     set_hw_test_led_state(HW_STATE_IDLE_DISCONNECTED);
+
+    int workq_prio = (APP_MAIN_THREAD_PRIORITY > 0) ?
+                     K_PRIO_PREEMPT(APP_MAIN_THREAD_PRIORITY) : K_PRIO_PREEMPT(10);
+    k_work_queue_start(&app_work_q, app_work_q_stack,
+                       K_THREAD_STACK_SIZEOF(app_work_q_stack),
+                       workq_prio, NULL);
 
     k_work_init_delayable(&heartbeat_work, heartbeat_work_handler);
     k_work_init_delayable(&tcp_service_work, tcp_service_work_handler);
