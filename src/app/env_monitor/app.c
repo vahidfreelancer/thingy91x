@@ -11,22 +11,39 @@
 #include "app_events.h"
 #include "cellular.h"
 #include "environment.h"
+#include "high_g.h"
 #include "led.h"
 #include "pmic.h"
 #include "storage.h"
 
 LOG_MODULE_REGISTER(app_env_monitor);
 
+#define RAD_TO_DEG_F 57.2957795f
+
 #define ENV_WORKQ_STACK_SIZE \
     ((APP_MAIN_THREAD_STACK_SIZE >= 4096) ? APP_MAIN_THREAD_STACK_SIZE : 4096)
 
+struct attitude_sample {
+    uint32_t uptime_sec;
+    float angle_x_deg;
+    float angle_y_deg;
+    float angle_z_deg;
+    bool valid;
+};
+
 static struct k_work_q env_work_q;
 static K_THREAD_STACK_DEFINE(env_work_q_stack, ENV_WORKQ_STACK_SIZE);
+static struct k_work_delayable attitude_sample_work;
 static struct k_work_delayable env_report_work;
 
 static K_SEM_DEFINE(lte_ready_sem, 0, 1);
 
+/* Static ring-like sample buffer (no heap allocation after boot) */
+static struct attitude_sample attitude_buf[ENV_ATTITUDE_MAX_SAMPLES];
+static uint32_t attitude_count = 0;
+
 static struct env_sensor_data env_data;
+static struct high_g_data accel_data;
 static struct pmic_battery_data batt_data;
 static struct cellular_signal_info cell_info;
 static struct cellular_network_metadata cell_meta;
@@ -67,6 +84,59 @@ static bool env_monitor_event_handler(const struct app_event_header *aeh)
 
 APP_EVENT_LISTENER(app_env_monitor, env_monitor_event_handler);
 APP_EVENT_SUBSCRIBE(app_env_monitor, app_network_event);
+
+static void sample_attitude_only(void)
+{
+    memset(&accel_data, 0, sizeof(accel_data));
+    int err = high_g_read(&accel_data);
+    (void)high_g_sleep();
+
+    struct attitude_sample s = {
+        .uptime_sec = (uint32_t)(k_uptime_get() / 1000LL),
+        .angle_x_deg = 0.0f,
+        .angle_y_deg = 0.0f,
+        .angle_z_deg = 0.0f,
+        .valid = false,
+    };
+
+    if (err == 0 && accel_data.valid) {
+        float ax = accel_data.accel_x;
+        float ay = accel_data.accel_y;
+        float az = accel_data.accel_z;
+
+        /* Tilt angles derived from 3-axis ultra-low-power accelerometer */
+        s.angle_x_deg = atan2f(ay, az) * RAD_TO_DEG_F;
+        s.angle_y_deg = atan2f(-ax, sqrtf((ay * ay) + (az * az))) * RAD_TO_DEG_F;
+        s.angle_z_deg = atan2f(sqrtf((ax * ax) + (ay * ay)), az) * RAD_TO_DEG_F;
+        s.valid = true;
+
+        LOG_INF("[ATTITUDE #%u] t=%us | x=%.2f deg | y=%.2f deg | z=%.2f deg",
+                attitude_count + 1U, s.uptime_sec,
+                (double)s.angle_x_deg, (double)s.angle_y_deg, (double)s.angle_z_deg);
+    } else {
+        LOG_ERR("Failed to read attitude accelerometer (err: %d)", err);
+    }
+
+    if (attitude_count < ENV_ATTITUDE_MAX_SAMPLES) {
+        attitude_buf[attitude_count++] = s;
+    } else {
+        /* Keep the most recent ENV_ATTITUDE_MAX_SAMPLES entries */
+        memmove(&attitude_buf[0], &attitude_buf[1],
+                (ENV_ATTITUDE_MAX_SAMPLES - 1U) * sizeof(attitude_buf[0]));
+        attitude_buf[ENV_ATTITUDE_MAX_SAMPLES - 1U] = s;
+    }
+}
+
+static void attitude_sample_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    /* Wake only the ultra-low-power accelerometer, buffer attitude, and sleep */
+    sample_attitude_only();
+
+    k_work_reschedule_for_queue(&env_work_q, &attitude_sample_work,
+                                K_SECONDS(ENV_ATTITUDE_INTERVAL_SEC));
+}
 
 static int wait_for_cellular_attach(void)
 {
@@ -170,10 +240,44 @@ static int send_json_over_tcp(const char *payload, size_t len)
 
 static int build_json_report(char *buf, size_t max_len, float altitude_m)
 {
+    size_t offset = 0U;
+
     int written = snprintf(
         buf, max_len,
         "{\"profile\":\"env_monitor\",\"board\":\"Thingy:91 X PCA20065\","
         "\"seq\":%u,\"uptime_sec\":%u,\"report_interval_sec\":%u,"
+        "\"attitude_interval_sec\":%u,\"attitude_count\":%u,\"attitude\":[",
+        report_seq,
+        (unsigned int)(k_uptime_get() / 1000LL),
+        (unsigned int)ENV_REPORT_INTERVAL_SEC,
+        (unsigned int)ENV_ATTITUDE_INTERVAL_SEC,
+        (unsigned int)attitude_count);
+    if (written < 0 || (size_t)written >= max_len) {
+        return -ENOSPC;
+    }
+    offset = (size_t)written;
+
+    for (uint32_t i = 0U; i < attitude_count; i++) {
+        size_t rem = max_len - offset;
+        written = snprintf(
+            buf + offset, rem,
+            "%s{\"t\":%u,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"valid\":%s}",
+            (i > 0U) ? "," : "",
+            attitude_buf[i].uptime_sec,
+            (double)attitude_buf[i].angle_x_deg,
+            (double)attitude_buf[i].angle_y_deg,
+            (double)attitude_buf[i].angle_z_deg,
+            attitude_buf[i].valid ? "true" : "false");
+        if (written < 0 || (size_t)written >= rem) {
+            return -ENOSPC;
+        }
+        offset += (size_t)written;
+    }
+
+    size_t rem = max_len - offset;
+    written = snprintf(
+        buf + offset, rem,
+        "],"
         "\"env\":{\"valid\":%s,\"temperature_c\":%.2f,\"humidity_pct\":%.2f,"
         "\"pressure_hpa\":%.2f,\"altitude_m\":%.2f,\"gas_resistance_ohm\":%.0f,"
         "\"iaq_index\":%u},"
@@ -184,9 +288,6 @@ static int build_json_report(char *buf, size_t max_len, float altitude_m)
         "\"snr_db\":%d,\"cell_id\":\"0x%08X\",\"mcc\":%u,\"mnc\":%u,"
         "\"operator\":\"%s\",\"rat\":\"%s\",\"band\":%u,\"tac\":%u,"
         "\"ip\":\"%s\",\"roaming\":%s}}\n",
-        report_seq,
-        (unsigned int)(k_uptime_get() / 1000LL),
-        (unsigned int)ENV_REPORT_INTERVAL_SEC,
         env_data.valid ? "true" : "false",
         (double)env_data.temperature,
         (double)env_data.humidity,
@@ -216,24 +317,24 @@ static int build_json_report(char *buf, size_t max_len, float altitude_m)
         cell_meta.ip_address,
         cell_meta.roaming ? "true" : "false");
 
-    if (written < 0 || (size_t)written >= max_len) {
-        LOG_ERR("JSON payload truncated or formatting failed (written=%d, cap=%u)",
-                written, (unsigned int)max_len);
+    if (written < 0 || (size_t)written >= rem) {
+        LOG_ERR("JSON payload truncated or formatting failed (offset=%u, written=%d, cap=%u)",
+                (unsigned int)offset, written, (unsigned int)max_len);
         return -ENOSPC;
     }
 
-    return written;
+    return (int)(offset + (size_t)written);
 }
 
 static void enter_deep_sleep(void)
 {
+    (void)high_g_sleep();
     (void)env_sensor_sleep();
     (void)pmic_sleep();
     (void)cellular_modem_sleep();
     (void)led_off();
 
-    LOG_INF("[ENV SLEEP] Peripherals, modem, and LED powered down. Sleeping for %d s (1 hour).",
-            ENV_REPORT_INTERVAL_SEC);
+    LOG_INF("[ENV SLEEP] All sensors, modem, and LED off. MCU entering deep sleep.");
 }
 
 static void env_report_handler(struct k_work *work)
@@ -241,7 +342,8 @@ static void env_report_handler(struct k_work *work)
     ARG_UNUSED(work);
 
     report_seq++;
-    LOG_INF("[ENV WAKE #%u] Starting hourly measurement & JSON report cycle...", report_seq);
+    LOG_INF("[ENV REPORT #%u] Starting 6-hour measurement & JSON report cycle (%u buffered attitude samples)...",
+            report_seq, attitude_count);
 
     /* 1. Sample environmental sensor and suspend immediately */
     memset(&env_data, 0, sizeof(env_data));
@@ -279,21 +381,24 @@ static void env_report_handler(struct k_work *work)
     (void)cellular_modem_get_signal_info(&cell_info);
     (void)cellular_modem_get_network_metadata(&cell_meta);
 
-    /* 4. Serialize all sensor data and metadata to JSON and transmit over TCP */
+    /* 4. Serialize buffered attitude angles, sensor data, and metadata to JSON */
     int payload_len = build_json_report(json_payload, sizeof(json_payload), altitude_m);
     if (payload_len > 0) {
-        LOG_INF("[ENV JSON #%u] %s", report_seq, json_payload);
+        LOG_INF("[ENV JSON #%u] %d bytes ready", report_seq, payload_len);
         if (cell_info.registered) {
             err = send_json_over_tcp(json_payload, (size_t)payload_len);
             if (err < 0) {
-                LOG_ERR("Failed to send hourly JSON report (err: %d)", err);
+                LOG_ERR("Failed to send 6-hour JSON report (err: %d)", err);
             }
         } else {
             LOG_WRN("Skipping TCP send: cellular modem not registered.");
         }
     }
 
-    /* 5. Power down all subsystems and schedule next wake-up */
+    /* 5. Clear buffered attitude samples after report window */
+    attitude_count = 0U;
+
+    /* 6. Power down all subsystems and schedule next 6-hour report */
     enter_deep_sleep();
     k_work_reschedule_for_queue(&env_work_q, &env_report_work,
                                 K_SECONDS(ENV_REPORT_INTERVAL_SEC));
@@ -301,19 +406,21 @@ static void env_report_handler(struct k_work *work)
 
 int app_init(void)
 {
-    LOG_INF("Initializing Environmental Monitor Profile (Hourly JSON Report + Deep Sleep)...");
-    LOG_INF("Target Server: %s:%d | Interval: %d s | LTE Timeout: %d s",
+    LOG_INF("Initializing Environmental Monitor Profile (15m Attitude Buffer + 6h JSON Report)...");
+    LOG_INF("Server: %s:%d | Attitude: %d s | Report: %d s | Max Buffer: %d",
             ENV_SERVER_HOST, ENV_SERVER_PORT,
-            ENV_REPORT_INTERVAL_SEC, ENV_LTE_ATTACH_TIMEOUT_SEC);
+            ENV_ATTITUDE_INTERVAL_SEC, ENV_REPORT_INTERVAL_SEC,
+            ENV_ATTITUDE_MAX_SAMPLES);
 
     (void)env_sensor_init();
+    (void)high_g_init();
     (void)pmic_init();
     (void)led_driver_init();
     (void)storage_init();
     (void)cellular_modem_init();
 
-    /* Keep RGB LED off to minimize power draw */
-    (void)led_off();
+    /* Immediately suspend every peripheral, radio, and LED */
+    enter_deep_sleep();
 
     int workq_prio = (APP_MAIN_THREAD_PRIORITY > 0) ?
                      K_PRIO_PREEMPT(APP_MAIN_THREAD_PRIORITY) : K_PRIO_PREEMPT(5);
@@ -321,6 +428,7 @@ int app_init(void)
                        K_THREAD_STACK_SIZEOF(env_work_q_stack),
                        workq_prio, NULL);
 
+    k_work_init_delayable(&attitude_sample_work, attitude_sample_handler);
     k_work_init_delayable(&env_report_work, env_report_handler);
 
     return 0;
@@ -328,10 +436,12 @@ int app_init(void)
 
 void app_run(void)
 {
-    LOG_INF("Running Environmental Monitor Node (wake every %d s, report JSON, deep sleep)...",
-            ENV_REPORT_INTERVAL_SEC);
+    LOG_INF("Running Environmental Monitor Node (attitude every %d s, JSON report every %d s)...",
+            ENV_ATTITUDE_INTERVAL_SEC, ENV_REPORT_INTERVAL_SEC);
 
-    k_work_reschedule_for_queue(&env_work_q, &env_report_work, K_NO_WAIT);
+    k_work_reschedule_for_queue(&env_work_q, &attitude_sample_work, K_NO_WAIT);
+    k_work_reschedule_for_queue(&env_work_q, &env_report_work,
+                                K_SECONDS(ENV_REPORT_INTERVAL_SEC));
 
     while (1) {
         k_sleep(K_FOREVER);

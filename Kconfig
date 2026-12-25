@@ -48,14 +48,16 @@ config APP_PROFILE_ENV_MONITOR
     bool "Environmental Sensor Node"
     select APP_EVENT_BUS
     select APP_DRIVER_ENVIRONMENT
+    select APP_DRIVER_HIGH_G
     select APP_DRIVER_PMIC
     select APP_DRIVER_LED
     select APP_DRIVER_CELLULAR
     select APP_SERVICE_STORAGE
     help
-      Compiles the ultra-low-power environmental monitoring node that wakes up
-      hourly, reports BME688/PMIC/cellular metadata as JSON over TCP, and
-      enters deep sleep between transmissions.
+      Compiles the ultra-low-power environmental monitoring node that samples
+      angle attitude every 15 minutes into a static buffer, reports all sensor
+      data, metadata, and buffered attitude values as JSON every 6 hours over
+      cellular TCP, and stays in deep sleep between wake-ups.
 
 config APP_PROFILE_TRAVEL_HISTORY
     bool "Travel History Log Node"
@@ -237,10 +239,18 @@ config APP_ENV_MONITOR_SERVER_PORT
 config APP_ENV_MONITOR_REPORT_INTERVAL_SEC
     int "Environmental Monitor Wake & Report Interval (seconds)"
     depends on APP_PROFILE_ENV_MONITOR
-    default 3600
+    default 21600
     help
       Interval in seconds between wake-up, JSON telemetry reporting, and deep sleep.
-      Defaults to 3600 seconds (1 hour).
+      Defaults to 21600 seconds (6 hours).
+
+config APP_ENV_MONITOR_ATTITUDE_INTERVAL_SEC
+    int "Environmental Monitor Attitude Sample Interval (seconds)"
+    depends on APP_PROFILE_ENV_MONITOR
+    default 900
+    help
+      Interval in seconds between ultra-low-power angle attitude wake-ups.
+      Defaults to 900 seconds (15 minutes).
 
 config APP_ENV_MONITOR_LTE_ATTACH_TIMEOUT_SEC
     int "Environmental Monitor LTE Attach Timeout (seconds)"
