@@ -29,8 +29,39 @@
 #define CONTROL_LOOP_PERIOD_MS           (1000 / CONTROL_LOOP_RATE_HZ)
 
 /* Environmental Monitor Defaults */
-#define SENSOR_READ_INTERVAL_SEC         5
-#define UPLINK_INTERVAL_SEC              60
+#ifdef CONFIG_APP_ENV_MONITOR_REPORT_INTERVAL_SEC
+#define ENV_REPORT_INTERVAL_SEC          CONFIG_APP_ENV_MONITOR_REPORT_INTERVAL_SEC
+#else
+#define ENV_REPORT_INTERVAL_SEC          3600
+#endif
+
+#ifdef CONFIG_APP_ENV_MONITOR_LTE_ATTACH_TIMEOUT_SEC
+#define ENV_LTE_ATTACH_TIMEOUT_SEC       CONFIG_APP_ENV_MONITOR_LTE_ATTACH_TIMEOUT_SEC
+#else
+#define ENV_LTE_ATTACH_TIMEOUT_SEC       90
+#endif
+
+#ifdef CONFIG_APP_ENV_MONITOR_SERVER_HOST
+#define ENV_SERVER_HOST                  CONFIG_APP_ENV_MONITOR_SERVER_HOST
+#else
+#define ENV_SERVER_HOST                  "s4.sytemonitor.co.uk"
+#endif
+
+#ifdef CONFIG_APP_ENV_MONITOR_SERVER_FALLBACK_IP
+#define ENV_SERVER_FALLBACK_IP           CONFIG_APP_ENV_MONITOR_SERVER_FALLBACK_IP
+#else
+#define ENV_SERVER_FALLBACK_IP           "31.187.72.179"
+#endif
+
+#ifdef CONFIG_APP_ENV_MONITOR_SERVER_PORT
+#define ENV_SERVER_PORT                  CONFIG_APP_ENV_MONITOR_SERVER_PORT
+#else
+#define ENV_SERVER_PORT                  1200
+#endif
+
+#define ENV_JSON_BUFFER_SIZE             1024
+#define SENSOR_READ_INTERVAL_SEC         ENV_REPORT_INTERVAL_SEC
+#define UPLINK_INTERVAL_SEC              ENV_REPORT_INTERVAL_SEC
 
 /* Travel History Logger Defaults */
 #define LOG_INTERVAL_MS                  1000

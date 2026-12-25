@@ -50,10 +50,12 @@ config APP_PROFILE_ENV_MONITOR
     select APP_DRIVER_ENVIRONMENT
     select APP_DRIVER_PMIC
     select APP_DRIVER_LED
+    select APP_DRIVER_CELLULAR
     select APP_SERVICE_STORAGE
     help
-      Compiles the ultra-low-power environmental monitoring node using BME688
-      sensing, device PM sleep states, and periodic telemetry queuing.
+      Compiles the ultra-low-power environmental monitoring node that wakes up
+      hourly, reports BME688/PMIC/cellular metadata as JSON over TCP, and
+      enters deep sleep between transmissions.
 
 config APP_PROFILE_TRAVEL_HISTORY
     bool "Travel History Log Node"
@@ -216,5 +218,33 @@ config APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
     int "Inactivity Deep-Sleep Timeout (seconds)"
     depends on APP_PROFILE_HW_TEST
     default 60
+
+config APP_ENV_MONITOR_SERVER_HOST
+    string "Environmental Monitor TCP Server Hostname"
+    depends on APP_PROFILE_ENV_MONITOR
+    default "s4.sytemonitor.co.uk"
+
+config APP_ENV_MONITOR_SERVER_FALLBACK_IP
+    string "Environmental Monitor TCP Server Fallback IPv4"
+    depends on APP_PROFILE_ENV_MONITOR
+    default "31.187.72.179"
+
+config APP_ENV_MONITOR_SERVER_PORT
+    int "Environmental Monitor TCP Server Port"
+    depends on APP_PROFILE_ENV_MONITOR
+    default 1200
+
+config APP_ENV_MONITOR_REPORT_INTERVAL_SEC
+    int "Environmental Monitor Wake & Report Interval (seconds)"
+    depends on APP_PROFILE_ENV_MONITOR
+    default 3600
+    help
+      Interval in seconds between wake-up, JSON telemetry reporting, and deep sleep.
+      Defaults to 3600 seconds (1 hour).
+
+config APP_ENV_MONITOR_LTE_ATTACH_TIMEOUT_SEC
+    int "Environmental Monitor LTE Attach Timeout (seconds)"
+    depends on APP_PROFILE_ENV_MONITOR
+    default 90
 
 endmenu
