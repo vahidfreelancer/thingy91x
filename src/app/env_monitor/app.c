@@ -10,6 +10,7 @@
 #include "app_config.h"
 #include "app_events.h"
 #include "cellular.h"
+#include "crypto_layer.h"
 #include "environment.h"
 #include "high_g.h"
 #include "led.h"
@@ -48,7 +49,42 @@ static struct pmic_battery_data batt_data;
 static struct cellular_signal_info cell_info;
 static struct cellular_network_metadata cell_meta;
 static char json_payload[ENV_JSON_BUFFER_SIZE];
+/* Wire frame: [4-byte BE length] [12-byte ChaCha20 nonce] [ciphertext] */
+static uint8_t wire_packet[4U + CRYPTO_CHACHA20_PACKET_OVERHEAD + ENV_JSON_BUFFER_SIZE];
+static struct crypto_chacha20_ctx crypto_ctx;
 static uint32_t report_seq = 0;
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static int parse_hex_key(const char *hex, uint8_t out[CRYPTO_CHACHA20_KEY_SIZE])
+{
+    if (!hex || strlen(hex) != (CRYPTO_CHACHA20_KEY_SIZE * 2U)) {
+        return -EINVAL;
+    }
+
+    for (size_t i = 0U; i < CRYPTO_CHACHA20_KEY_SIZE; i++) {
+        int hi = hex_nibble(hex[i * 2U]);
+        int lo = hex_nibble(hex[(i * 2U) + 1U]);
+        if (hi < 0 || lo < 0) {
+            return -EINVAL;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    return 0;
+}
 
 static const char *charge_status_to_str(enum pmic_charge_status status)
 {
@@ -381,18 +417,38 @@ static void env_report_handler(struct k_work *work)
     (void)cellular_modem_get_signal_info(&cell_info);
     (void)cellular_modem_get_network_metadata(&cell_meta);
 
-    /* 4. Serialize buffered attitude angles, sensor data, and metadata to JSON */
+    /* 4. Serialize buffered attitude angles, sensor data, and metadata to JSON, then encrypt */
     int payload_len = build_json_report(json_payload, sizeof(json_payload), altitude_m);
     if (payload_len > 0) {
-        LOG_INF("[ENV JSON #%u] %d bytes ready", report_seq, payload_len);
-        if (cell_info.registered) {
-            err = send_json_over_tcp(json_payload, (size_t)payload_len);
-            if (err < 0) {
-                LOG_ERR("Failed to send 6-hour JSON report (err: %d)", err);
-            }
+        size_t sealed_len = 0U;
+        err = crypto_chacha20_packet_seal(&crypto_ctx,
+                                          (const uint8_t *)json_payload,
+                                          (size_t)payload_len,
+                                          wire_packet + 4U,
+                                          sizeof(wire_packet) - 4U,
+                                          &sealed_len);
+        if (err < 0) {
+            LOG_ERR("ChaCha20-256 encryption failed (err: %d)", err);
         } else {
-            LOG_WRN("Skipping TCP send: cellular modem not registered.");
+            /* 4-byte big-endian length prefix for TCP stream framing */
+            wire_packet[0] = (uint8_t)((sealed_len >> 24) & 0xFFU);
+            wire_packet[1] = (uint8_t)((sealed_len >> 16) & 0xFFU);
+            wire_packet[2] = (uint8_t)((sealed_len >> 8) & 0xFFU);
+            wire_packet[3] = (uint8_t)(sealed_len & 0xFFU);
+
+            LOG_INF("[ENV REPORT #%u] Plain=%d B | Encrypted frame=%u B (ChaCha20-256)",
+                    report_seq, payload_len, (unsigned int)(4U + sealed_len));
+
+            if (cell_info.registered) {
+                err = send_json_over_tcp((const char *)wire_packet, 4U + sealed_len);
+                if (err < 0) {
+                    LOG_ERR("Failed to send encrypted 6-hour report (err: %d)", err);
+                }
+            } else {
+                LOG_WRN("Skipping TCP send: cellular modem not registered.");
+            }
         }
+        crypto_zeroize(json_payload, (size_t)payload_len);
     }
 
     /* 5. Clear buffered attitude samples after report window */
@@ -418,6 +474,33 @@ int app_init(void)
     (void)led_driver_init();
     (void)storage_init();
     (void)cellular_modem_init();
+
+    int c_err = crypto_layer_init();
+    if (c_err < 0) {
+        LOG_ERR("Crypto layer init failed (err: %d)", c_err);
+        return c_err;
+    }
+
+    c_err = crypto_chacha20_init_ctx(&crypto_ctx);
+    if (c_err < 0) {
+        LOG_ERR("ChaCha20 context init failed (err: %d)", c_err);
+        return c_err;
+    }
+
+    uint8_t key_buf[CRYPTO_CHACHA20_KEY_SIZE];
+    c_err = parse_hex_key(ENV_CRYPTO_KEY_HEX, key_buf);
+    if (c_err < 0) {
+        LOG_ERR("Invalid CONFIG_APP_ENV_MONITOR_CRYPTO_KEY_HEX (expected 64 hex chars)");
+        crypto_zeroize(key_buf, sizeof(key_buf));
+        return c_err;
+    }
+
+    c_err = crypto_chacha20_set_key(&crypto_ctx, key_buf);
+    crypto_zeroize(key_buf, sizeof(key_buf));
+    if (c_err < 0) {
+        LOG_ERR("Failed to load ChaCha20-256 key into TF-M (err: %d)", c_err);
+        return c_err;
+    }
 
     /* Immediately suspend every peripheral, radio, and LED */
     enter_deep_sleep();

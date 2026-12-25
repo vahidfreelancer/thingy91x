@@ -53,11 +53,12 @@ config APP_PROFILE_ENV_MONITOR
     select APP_DRIVER_LED
     select APP_DRIVER_CELLULAR
     select APP_SERVICE_STORAGE
+    select APP_SERVICE_CRYPTO
     help
       Compiles the ultra-low-power environmental monitoring node that samples
-      angle attitude every 15 minutes into a static buffer, reports all sensor
-      data, metadata, and buffered attitude values as JSON every 6 hours over
-      cellular TCP, and stays in deep sleep between wake-ups.
+      angle attitude every 15 minutes into a static buffer, encrypts all sensor
+      data, metadata, and buffered attitude values with ChaCha20-256, reports
+      them over cellular TCP every 6 hours, and stays in deep sleep between wake-ups.
 
 config APP_PROFILE_TRAVEL_HISTORY
     bool "Travel History Log Node"
@@ -256,5 +257,14 @@ config APP_ENV_MONITOR_LTE_ATTACH_TIMEOUT_SEC
     int "Environmental Monitor LTE Attach Timeout (seconds)"
     depends on APP_PROFILE_ENV_MONITOR
     default 90
+
+config APP_ENV_MONITOR_CRYPTO_KEY_HEX
+    string "Environmental Monitor ChaCha20-256 Pre-Shared Key (64 hex chars)"
+    depends on APP_PROFILE_ENV_MONITOR
+    default "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    help
+      256-bit (32-byte) ChaCha20 key encoded as 64 hexadecimal characters.
+      Must match the --key argument passed to Tools/Terminal/env_monitor_server.py.
+      Change this default before production deployment.
 
 endmenu
