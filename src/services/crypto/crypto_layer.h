@@ -6,6 +6,16 @@
 #include <stdbool.h>
 #include <psa/crypto.h>
 
+#if defined(CONFIG_PSA_NEED_CC3XX_STREAM_CIPHER_CHACHA20) && !defined(CONFIG_TFM_PROFILE_TYPE_MINIMAL)
+#define CRYPTO_LAYER_USE_PSA_CC3XX 1
+#else
+#define CRYPTO_LAYER_USE_PSA_CC3XX 0
+#include <ocrypto_chacha20.h>
+#if defined(CONFIG_APP_CRYPTO_CHACHA20_POLY1305)
+#include <ocrypto_chacha20_poly1305.h>
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,20 +50,28 @@ extern "C" {
  * retained in Non-Secure application memory; only the opaque PSA key handle is stored.
  */
 struct crypto_chacha20_ctx {
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     psa_key_id_t stream_key_id; /**< TF-M Secure key handle for PSA_ALG_STREAM_CIPHER */
 #if defined(CONFIG_APP_CRYPTO_CHACHA20_POLY1305)
     psa_key_id_t aead_key_id;   /**< TF-M Secure key handle for PSA_ALG_CHACHA20_POLY1305 */
 #endif
+#else
+    uint8_t key[CRYPTO_CHACHA20_KEY_SIZE]; /**< 256-bit ChaCha20 key (wiped on destroy_ctx) */
+#endif
     uint32_t nonce_salt;        /**< 32-bit random session salt seeded once from CC310 TRNG */
     uint64_t tx_counter;        /**< 64-bit monotonic packet counter (zero TRNG draw per packet) */
-    bool key_loaded;            /**< True when valid 256-bit key handle is active in TF-M */
+    bool key_loaded;            /**< True when valid 256-bit key is active */
 };
 
 /**
  * @brief Streaming ChaCha20-256 state for chunked TCP socket transmission/reception.
  */
 struct crypto_chacha20_stream {
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     psa_cipher_operation_t op;  /**< Underlying PSA multi-part cipher operation handle */
+#else
+    ocrypto_chacha20_ctx op;    /**< Nordic Oberon ARMv8-M incremental ChaCha20-256 state */
+#endif
     bool active;                /**< True while stream operation is open */
 };
 

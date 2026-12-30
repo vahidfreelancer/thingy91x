@@ -410,26 +410,31 @@ static int open_real_tcp_socket(void)
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(SERVER_PORT);
 
-    LOG_INF("[DNS] Resolving '%s' port %d...", SERVER_HOST, SERVER_PORT);
-
-    struct zsock_addrinfo hints = {
-        .ai_family = AF_INET,
-        .ai_socktype = SOCK_STREAM,
-    };
-    struct zsock_addrinfo *res = NULL;
-    char port_str[8];
-    snprintf(port_str, sizeof(port_str), "%d", SERVER_PORT);
-
-    int err = zsock_getaddrinfo(SERVER_HOST, port_str, &hints, &res);
-    if (err == 0 && res) {
-        struct sockaddr_in *in = (struct sockaddr_in *)res->ai_addr;
-        server_addr.sin_addr = in->sin_addr;
-        zsock_freeaddrinfo(res);
-        LOG_INF("[DNS] Resolved '%s' via DNS.", SERVER_HOST);
+    /* Direct IPv4 connection (skip DNS when SERVER_HOST is already an IPv4 literal) */
+    if (zsock_inet_pton(AF_INET, SERVER_HOST, &server_addr.sin_addr) == 1) {
+        LOG_INF("[TCP] Using direct IPv4 target %s:%d (DNS bypassed).", SERVER_HOST, SERVER_PORT);
     } else {
-        LOG_WRN("[DNS] getaddrinfo returned %d; falling back to %s", err, SERVER_FALLBACK_IP);
-        if (zsock_inet_pton(AF_INET, SERVER_FALLBACK_IP, &server_addr.sin_addr) != 1) {
-            return -EINVAL;
+        LOG_INF("[DNS] Resolving '%s' port %d...", SERVER_HOST, SERVER_PORT);
+
+        struct zsock_addrinfo hints = {
+            .ai_family = AF_INET,
+            .ai_socktype = SOCK_STREAM,
+        };
+        struct zsock_addrinfo *res = NULL;
+        char port_str[8];
+        snprintf(port_str, sizeof(port_str), "%d", SERVER_PORT);
+
+        int err = zsock_getaddrinfo(SERVER_HOST, port_str, &hints, &res);
+        if (err == 0 && res) {
+            struct sockaddr_in *in = (struct sockaddr_in *)res->ai_addr;
+            server_addr.sin_addr = in->sin_addr;
+            zsock_freeaddrinfo(res);
+            LOG_INF("[DNS] Resolved '%s' via DNS.", SERVER_HOST);
+        } else {
+            LOG_WRN("[DNS] getaddrinfo returned %d; falling back to %s", err, SERVER_FALLBACK_IP);
+            if (zsock_inet_pton(AF_INET, SERVER_FALLBACK_IP, &server_addr.sin_addr) != 1) {
+                return -EINVAL;
+            }
         }
     }
 
@@ -448,7 +453,7 @@ static int open_real_tcp_socket(void)
     (void)zsock_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
     LOG_INF("[TCP CONNECT] Connecting fd=%d to %s:%d...", fd, SERVER_HOST, SERVER_PORT);
-    err = zsock_connect(fd, (struct sockaddr *)&server_addr, sizeof(server_addr));
+    int err = zsock_connect(fd, (struct sockaddr *)&server_addr, sizeof(server_addr));
     if (err < 0) {
         int conn_err = (errno > 0) ? -errno : -ECONNREFUSED;
         LOG_ERR("[TCP ERROR] zsock_connect to %s:%d failed (err: %d)", SERVER_HOST, SERVER_PORT, conn_err);
@@ -529,6 +534,7 @@ static void heartbeat_work_handler(struct k_work *work)
     }
 
     static uint32_t heartbeat_cnt = 0;
+    static bool reg_diag_logged = false;
     heartbeat_cnt++;
 
     (void)cellular_modem_get_signal_info(&cell_info);
@@ -537,15 +543,28 @@ static void heartbeat_work_handler(struct k_work *work)
     const char *op_name = (cell_meta.operator_name[0] != '\0') ? cell_meta.operator_name : "Searching...";
     const char *ip_addr = (cell_meta.ip_address[0] != '\0') ? cell_meta.ip_address : "0.0.0.0";
 
+    /* Periodic AT registration diagnostics while searching (5s, then every 15s) and once on attach */
+    if (!cell_info.registered) {
+        reg_diag_logged = false;
+        if (heartbeat_cnt == 5U || (heartbeat_cnt > 5U && (heartbeat_cnt % 15U) == 0U)) {
+            (void)cellular_modem_log_diagnostics();
+        }
+    } else if (!reg_diag_logged) {
+        reg_diag_logged = true;
+        LOG_INF("[CELLULAR READY] Registered on %s | Operator: %s | RSRP: %d dBm | IP: %s",
+                cell_meta.rat_name, op_name, cell_info.rsrp_dbm, ip_addr);
+        (void)cellular_modem_log_diagnostics();
+    }
+
     int64_t idle_duration_ms = k_uptime_get() - last_activity_timestamp;
     uint32_t seconds_until_sleep = (idle_duration_ms >= INACTIVITY_TIMEOUT_MS) ? 0U :
         (uint32_t)((INACTIVITY_TIMEOUT_MS - idle_duration_ms) / 1000LL);
 
-    LOG_INF("[HEARTBEAT #%u] Uptime: %us | LED State: %s | Idle: %us (Sleep in %us) | LTE: %d dBm (%s) | IP: %s",
+    LOG_INF("[HEARTBEAT #%u] Uptime: %us | LED State: %s | Idle: %us (Sleep in %us) | LTE[%s]: %d dBm (%s) | IP: %s",
             heartbeat_cnt, (unsigned int)(k_uptime_get() / 1000),
             led_state_names[current_led_state],
             (unsigned int)(idle_duration_ms / 1000LL), seconds_until_sleep,
-            cell_info.rsrp_dbm, op_name, ip_addr);
+            cell_meta.rat_name, cell_info.rsrp_dbm, op_name, ip_addr);
 
     if (idle_duration_ms >= INACTIVITY_TIMEOUT_MS) {
         enter_deep_sleep();
@@ -568,7 +587,7 @@ static bool hw_test_event_handler(const struct app_event_header *aeh)
         if (is_deep_sleep_active) {
             LOG_INF("[USER ACTION] %s Pressed! Waking system from DEEP SLEEP...", btn_name);
             is_deep_sleep_active = false;
-            (void)cellular_modem_connect(CELLULAR_MODE_LTE_M);
+            (void)cellular_modem_connect(CELLULAR_MODE_AUTO);
             k_work_reschedule(&heartbeat_work, K_NO_WAIT);
         } else {
             LOG_INF("[USER ACTION] %s Pressed! Initiating TCP connection to %s:%d...",
@@ -603,7 +622,7 @@ int app_init(void)
     (void)mag_sensor_init();
     (void)wifi_scan_init();
     (void)cellular_modem_init();
-    (void)cellular_modem_connect(CELLULAR_MODE_LTE_M);
+    (void)cellular_modem_connect(CELLULAR_MODE_AUTO);
     (void)ekf_fusion_init(&ekf_filter);
     (void)crypto_layer_init();
 

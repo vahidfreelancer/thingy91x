@@ -7,11 +7,9 @@
 
 LOG_MODULE_REGISTER(crypto_layer);
 
-/* Thread-safety lock protecting initialization and multi-step context mutations */
 static K_MUTEX_DEFINE(crypto_mutex);
 static bool crypto_initialized = false;
 
-/* In-place processing scratch chunk size (1 ChaCha20 block = 64 bytes on stack, zero heap) */
 #define INPLACE_CHUNK_BYTES CRYPTO_CHACHA20_BLOCK_SIZE
 
 static int psa_status_to_errno(psa_status_t status)
@@ -71,8 +69,8 @@ int crypto_layer_init(void)
     crypto_initialized = true;
     k_mutex_unlock(&crypto_mutex);
 
-    LOG_INF("nRF9151 Cryptography Layer initialized (ChaCha20-256 via TF-M PSA / %s).",
-            IS_ENABLED(CONFIG_PSA_CRYPTO_DRIVER_CC3XX) ? "CryptoCell-310 HW" : "PSA Core");
+    LOG_INF("nRF9151 Cryptography Layer initialized (ChaCha20-256: %s + CC310 HW TRNG).",
+            CRYPTO_LAYER_USE_PSA_CC3XX ? "TF-M CryptoCell-310 PSA" : "Nordic Oberon ARMv8-M");
 
 #if defined(CONFIG_APP_CRYPTO_SELFTEST_ON_INIT)
     struct crypto_chacha20_diag diag = {0};
@@ -116,9 +114,11 @@ int crypto_chacha20_init_ctx(struct crypto_chacha20_ctx *ctx)
     }
 
     memset(ctx, 0, sizeof(*ctx));
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     ctx->stream_key_id = PSA_KEY_ID_NULL;
 #if defined(CONFIG_APP_CRYPTO_CHACHA20_POLY1305)
     ctx->aead_key_id = PSA_KEY_ID_NULL;
+#endif
 #endif
     ctx->key_loaded = false;
     return 0;
@@ -126,6 +126,7 @@ int crypto_chacha20_init_ctx(struct crypto_chacha20_ctx *ctx)
 
 static void destroy_ctx_keys_unlocked(struct crypto_chacha20_ctx *ctx)
 {
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     if (ctx->stream_key_id != PSA_KEY_ID_NULL) {
         (void)psa_destroy_key(ctx->stream_key_id);
         ctx->stream_key_id = PSA_KEY_ID_NULL;
@@ -135,6 +136,9 @@ static void destroy_ctx_keys_unlocked(struct crypto_chacha20_ctx *ctx)
         (void)psa_destroy_key(ctx->aead_key_id);
         ctx->aead_key_id = PSA_KEY_ID_NULL;
     }
+#endif
+#else
+    crypto_zeroize(ctx->key, sizeof(ctx->key));
 #endif
     ctx->key_loaded = false;
 }
@@ -156,6 +160,7 @@ int crypto_chacha20_destroy_ctx(struct crypto_chacha20_ctx *ctx)
 static int import_raw_key_pair(struct crypto_chacha20_ctx *ctx,
                                const uint8_t key[CRYPTO_CHACHA20_KEY_SIZE])
 {
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
     psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
@@ -187,12 +192,15 @@ static int import_raw_key_pair(struct crypto_chacha20_ctx *ctx,
         return psa_status_to_errno(status);
     }
 #endif
+#else
+    memcpy(ctx->key, key, CRYPTO_CHACHA20_KEY_SIZE);
+#endif
 
-    /* Seed 32-bit session salt once from hardware TRNG to avoid per-packet TRNG draw */
-    status = psa_generate_random((uint8_t *)&ctx->nonce_salt, sizeof(ctx->nonce_salt));
-    if (status != PSA_SUCCESS) {
+    /* Seed 32-bit session salt once from CC310 hardware TRNG to avoid per-packet TRNG draw */
+    psa_status_t rng_status = psa_generate_random((uint8_t *)&ctx->nonce_salt, sizeof(ctx->nonce_salt));
+    if (rng_status != PSA_SUCCESS) {
         destroy_ctx_keys_unlocked(ctx);
-        return psa_status_to_errno(status);
+        return psa_status_to_errno(rng_status);
     }
 
     ctx->tx_counter = 0ULL;
@@ -248,7 +256,6 @@ int crypto_chacha20_generate_key(struct crypto_chacha20_ctx *ctx,
         memcpy(exported_key, temp_key, sizeof(temp_key));
     }
 
-    /* Immediately wipe temporary key material from Non-Secure stack */
     crypto_zeroize(temp_key, sizeof(temp_key));
     return err;
 }
@@ -285,9 +292,10 @@ int crypto_chacha20_stream_start(struct crypto_chacha20_stream *stream,
         return -EINVAL;
     }
 
-    stream->op = psa_cipher_operation_init();
     stream->active = false;
 
+#if CRYPTO_LAYER_USE_PSA_CC3XX
+    stream->op = psa_cipher_operation_init();
     psa_status_t status = encrypt
         ? psa_cipher_encrypt_setup(&stream->op, ctx->stream_key_id, PSA_ALG_STREAM_CIPHER)
         : psa_cipher_decrypt_setup(&stream->op, ctx->stream_key_id, PSA_ALG_STREAM_CIPHER);
@@ -302,6 +310,10 @@ int crypto_chacha20_stream_start(struct crypto_chacha20_stream *stream,
         LOG_ERR("psa_cipher_set_iv failed (psa=%d)", (int)status);
         return psa_status_to_errno(status);
     }
+#else
+    ARG_UNUSED(encrypt);
+    ocrypto_chacha20_init(&stream->op, nonce, CRYPTO_CHACHA20_NONCE_SIZE, ctx->key, 0U);
+#endif
 
     stream->active = true;
     return 0;
@@ -327,11 +339,7 @@ int crypto_chacha20_stream_update(struct crypto_chacha20_stream *stream,
         return 0;
     }
 
-    /*
-     * Memory-efficient in-place support (`input == output` or overlapping buffers):
-     * Process 64-byte blocks through a tiny stack buffer so TF-M IPC input/output
-     * iovecs never alias while requiring zero heap allocation.
-     */
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     if (input == output) {
         uint8_t scratch[INPLACE_CHUNK_BYTES];
         size_t offset = 0U;
@@ -378,6 +386,13 @@ int crypto_chacha20_stream_update(struct crypto_chacha20_stream *stream,
         *output_len = produced;
     }
     return 0;
+#else
+    ocrypto_chacha20_update(&stream->op, output, input, length);
+    if (output_len) {
+        *output_len = length;
+    }
+    return 0;
+#endif
 }
 
 int crypto_chacha20_stream_finish(struct crypto_chacha20_stream *stream)
@@ -386,6 +401,7 @@ int crypto_chacha20_stream_finish(struct crypto_chacha20_stream *stream)
         return -EINVAL;
     }
 
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     uint8_t tail[16];
     size_t tail_len = 0U;
     psa_status_t status = psa_cipher_finish(&stream->op, tail, sizeof(tail), &tail_len);
@@ -397,12 +413,21 @@ int crypto_chacha20_stream_finish(struct crypto_chacha20_stream *stream)
         return psa_status_to_errno(status);
     }
     return 0;
+#else
+    crypto_zeroize(&stream->op, sizeof(stream->op));
+    stream->active = false;
+    return 0;
+#endif
 }
 
 void crypto_chacha20_stream_abort(struct crypto_chacha20_stream *stream)
 {
     if (stream && stream->active) {
+#if CRYPTO_LAYER_USE_PSA_CC3XX
         (void)psa_cipher_abort(&stream->op);
+#else
+        crypto_zeroize(&stream->op, sizeof(stream->op));
+#endif
         stream->active = false;
     }
 }
@@ -420,6 +445,7 @@ int crypto_chacha20_crypt(const struct crypto_chacha20_ctx *ctx,
         return 0;
     }
 
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     struct crypto_chacha20_stream stream;
     int err = crypto_chacha20_stream_start(&stream, ctx, nonce, true);
     if (err < 0) {
@@ -433,6 +459,10 @@ int crypto_chacha20_crypt(const struct crypto_chacha20_ctx *ctx,
     }
 
     return crypto_chacha20_stream_finish(&stream);
+#else
+    ocrypto_chacha20_encode(output, input, length, nonce, CRYPTO_CHACHA20_NONCE_SIZE, ctx->key, 0U);
+    return 0;
+#endif
 }
 
 int crypto_chacha20_packet_seal(struct crypto_chacha20_ctx *ctx,
@@ -455,7 +485,6 @@ int crypto_chacha20_packet_seal(struct crypto_chacha20_ctx *ctx,
         return err;
     }
 
-    /* Support in-place payload when plaintext already sits at packet_out + 12 */
     err = crypto_chacha20_crypt(ctx,
                                 nonce,
                                 plaintext,
@@ -495,7 +524,6 @@ int crypto_chacha20_packet_open(const struct crypto_chacha20_ctx *ctx,
 
     const uint8_t *ciphertext = packet_in + CRYPTO_CHACHA20_NONCE_SIZE;
 
-    /* If caller passed packet_in as plaintext_out, shift body forward first for zero-copy reuse */
     if (plaintext_out == packet_in && body_len > 0U) {
         memmove(plaintext_out, ciphertext, body_len);
         ciphertext = plaintext_out;
@@ -528,6 +556,7 @@ int crypto_chacha20_poly1305_encrypt(const struct crypto_chacha20_ctx *ctx,
         return -ENOBUFS;
     }
 
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     psa_status_t status = psa_aead_encrypt(ctx->aead_key_id,
                                            PSA_ALG_CHACHA20_POLY1305,
                                            nonce,
@@ -543,7 +572,15 @@ int crypto_chacha20_poly1305_encrypt(const struct crypto_chacha20_ctx *ctx,
         LOG_ERR("psa_aead_encrypt failed (psa=%d)", (int)status);
         return psa_status_to_errno(status);
     }
-
+#else
+    ocrypto_chacha20_poly1305_encrypt(ciphertext_out + plaintext_len,
+                                      ciphertext_out,
+                                      plaintext, plaintext_len,
+                                      aad, aad_len,
+                                      nonce, CRYPTO_CHACHA20_NONCE_SIZE,
+                                      ctx->key);
+    *ciphertext_len = plaintext_len + CRYPTO_CHACHA20_POLY1305_TAG;
+#endif
     return 0;
 }
 
@@ -563,10 +600,13 @@ int crypto_chacha20_poly1305_decrypt(const struct crypto_chacha20_ctx *ctx,
     if (ciphertext_len < CRYPTO_CHACHA20_POLY1305_TAG) {
         return -EMSGSIZE;
     }
-    if (plaintext_cap < ciphertext_len - CRYPTO_CHACHA20_POLY1305_TAG) {
+
+    size_t body_len = ciphertext_len - CRYPTO_CHACHA20_POLY1305_TAG;
+    if (plaintext_cap < body_len) {
         return -ENOBUFS;
     }
 
+#if CRYPTO_LAYER_USE_PSA_CC3XX
     psa_status_t status = psa_aead_decrypt(ctx->aead_key_id,
                                            PSA_ALG_CHACHA20_POLY1305,
                                            nonce,
@@ -582,31 +622,32 @@ int crypto_chacha20_poly1305_decrypt(const struct crypto_chacha20_ctx *ctx,
         LOG_WRN("ChaCha20-Poly1305 authentication/decryption failed (psa=%d)", (int)status);
         return psa_status_to_errno(status);
     }
-
+#else
+    int res = ocrypto_chacha20_poly1305_decrypt(ciphertext + body_len,
+                                                plaintext_out,
+                                                ciphertext, body_len,
+                                                aad, aad_len,
+                                                nonce, CRYPTO_CHACHA20_NONCE_SIZE,
+                                                ctx->key);
+    if (res != 0) {
+        crypto_zeroize(plaintext_out, body_len);
+        LOG_WRN("ChaCha20-Poly1305 authentication tag mismatch!");
+        return -EBADMSG;
+    }
+    *plaintext_len = body_len;
+#endif
     return 0;
 }
 #endif /* CONFIG_APP_CRYPTO_CHACHA20_POLY1305 */
 
 int crypto_chacha20_selftest(struct crypto_chacha20_diag *diag)
 {
-    /*
-     * RFC 8439 Section 2.1.1 / PSA ChaCha20-256 Known-Answer Test Vector
-     * Key:   00:01:02:...:1f (256 bits)
-     * Nonce: 00:00:00:09:00:00:00:4a:00:00:00:00 (96 bits, initial counter = 0 per PSA spec)
-     * Expected Block 0 Keystream (first 64 bytes) from RFC 8439 Sec 2.1.1 (with counter=1
-     * vs counter=0: PSA_ALG_STREAM_CIPHER specifies initial counter = 0; verify RFC 8439
-     * key=00..1f, nonce=00..00 -> first 16 keystream bytes = 76 b8 e0 ad a0 f1 3d 90 40 5d 6a e5 53 86 bd 28).
-     */
     static const uint8_t kat_key[CRYPTO_CHACHA20_KEY_SIZE] = {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
         0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
     };
-    /* Standard IETF test vector (draft-agl-tls-chacha20poly1305 / RFC 8439 counter=0, key=all-zero, nonce=all-zero):
-     * First 16 bytes of ChaCha20(key=0^32, nonce=0^12, counter=0) =
-     * 76 b8 e0 ad a0 f1 3d 90 40 5d 6a e5 53 86 bd 28
-     */
     static const uint8_t zero_key[CRYPTO_CHACHA20_KEY_SIZE] = {0};
     static const uint8_t zero_nonce[CRYPTO_CHACHA20_NONCE_SIZE] = {0};
     static const uint8_t expected_ks0[16] = {
@@ -616,7 +657,7 @@ int crypto_chacha20_selftest(struct crypto_chacha20_diag *diag)
 
     if (diag) {
         memset(diag, 0, sizeof(*diag));
-        diag->hw_cc310_active = IS_ENABLED(CONFIG_PSA_CRYPTO_DRIVER_CC3XX);
+        diag->hw_cc310_active = IS_ENABLED(CONFIG_PSA_ACCEL_GENERATE_RANDOM);
     }
 
     uint32_t start_cyc = k_cycle_get_32();
@@ -624,7 +665,6 @@ int crypto_chacha20_selftest(struct crypto_chacha20_diag *diag)
     struct crypto_chacha20_ctx ctx;
     crypto_chacha20_init_ctx(&ctx);
 
-    /* 1. Known-Answer Test (KAT): Encrypt 16 zero bytes -> must equal ChaCha20 keystream */
     int err = crypto_chacha20_set_key(&ctx, zero_key);
     if (err < 0) {
         return err;
@@ -641,7 +681,6 @@ int crypto_chacha20_selftest(struct crypto_chacha20_diag *diag)
         diag->kat_passed = true;
     }
 
-    /* 2. In-place 256-bit ChaCha20 Encrypt + Decrypt Round-Trip */
     static const char sample_msg[] = "Thingy91X-ChaCha20-256-SocketFrame";
     const size_t msg_len = sizeof(sample_msg) - 1U;
 
@@ -674,7 +713,6 @@ int crypto_chacha20_selftest(struct crypto_chacha20_diag *diag)
         diag->inplace_passed = true;
     }
 
-    /* 3. Socket Packet Seal / Open ([12B Nonce || Ciphertext]) */
     uint8_t wire_pkt[CRYPTO_CHACHA20_PACKET_OVERHEAD + 48];
     uint8_t opened[48] = {0};
     size_t wire_len = 0U;

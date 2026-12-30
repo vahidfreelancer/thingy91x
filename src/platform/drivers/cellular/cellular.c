@@ -36,6 +36,7 @@ static uint16_t cached_band = 0;
 static uint16_t cached_tac = 0;
 static char cached_operator[32] = "";
 static char cached_ip[16] = "0.0.0.0";
+static char cached_rat[16] = "NONE";
 
 #if defined(CONFIG_LTE_LINK_CONTROL)
 static void lte_evt_handler(const struct lte_lc_evt *const evt)
@@ -59,15 +60,32 @@ static void lte_evt_handler(const struct lte_lc_evt *const evt)
 #else
             ARG_UNUSED(was_registered);
 #endif
+        } else if (evt->nw_reg_status == LTE_LC_NW_REG_SEARCHING) {
+            LOG_INF("[CELLULAR] Searching for LTE-M / NB-IoT network...");
         } else if (evt->nw_reg_status == LTE_LC_NW_REG_NOT_REGISTERED ||
                    evt->nw_reg_status == LTE_LC_NW_REG_REGISTRATION_DENIED) {
-            if (is_registered) {
+            if (is_registered || evt->nw_reg_status == LTE_LC_NW_REG_REGISTRATION_DENIED) {
                 is_registered = false;
-                LOG_WRN("[CELLULAR] LTE registration lost (status=%d)", (int)evt->nw_reg_status);
+                LOG_WRN("[CELLULAR] LTE registration %s (status=%d)",
+                        (evt->nw_reg_status == LTE_LC_NW_REG_REGISTRATION_DENIED) ? "DENIED" : "lost",
+                        (int)evt->nw_reg_status);
 #if defined(CONFIG_APP_EVENT_BUS)
                 app_events_publish_network(APP_NET_CELLULAR_DISCONNECTED, (int32_t)evt->nw_reg_status);
 #endif
             }
+        }
+        break;
+
+    case LTE_LC_EVT_LTE_MODE_UPDATE:
+        if (evt->lte_mode == LTE_LC_LTE_MODE_LTEM) {
+            strncpy(cached_rat, "LTE-M", sizeof(cached_rat));
+            LOG_INF("[CELLULAR RAT] Operator negotiated: LTE-M (Cat-M1)");
+        } else if (evt->lte_mode == LTE_LC_LTE_MODE_NBIOT) {
+            strncpy(cached_rat, "NB-IoT", sizeof(cached_rat));
+            LOG_INF("[CELLULAR RAT] Operator negotiated: NB-IoT (Cat-NB1/NB2)");
+        } else {
+            strncpy(cached_rat, "NONE", sizeof(cached_rat));
+            LOG_INF("[CELLULAR RAT] No active LTE mode (%d)", (int)evt->lte_mode);
         }
         break;
 
@@ -83,6 +101,35 @@ static void lte_evt_handler(const struct lte_lc_evt *const evt)
 #endif
 
 #if defined(CONFIG_NRF_MODEM_LIB)
+static void sanitize_at_response(char *buf)
+{
+    if (!buf) {
+        return;
+    }
+    /* Replace CR/LF with spaces and strip trailing OK for single-line log output */
+    for (char *p = buf; *p != '\0'; p++) {
+        if (*p == '\r' || *p == '\n') {
+            *p = ' ';
+        }
+    }
+    size_t len = strlen(buf);
+    while (len > 0U && buf[len - 1U] == ' ') {
+        buf[--len] = '\0';
+    }
+}
+
+static void log_at_diag_cmd(const char *cmd)
+{
+    char resp[192] = {0};
+    int err = nrf_modem_at_cmd(resp, sizeof(resp), "%s", cmd);
+    if (err == 0) {
+        sanitize_at_response(resp);
+        LOG_INF("[CELL DIAG] %s -> %s", cmd, resp[0] ? resp : "(empty)");
+    } else {
+        LOG_WRN("[CELL DIAG] %s failed (err=%d)", cmd, err);
+    }
+}
+
 static void refresh_modem_signal_at(void)
 {
     int rsrq_idx = 255;
@@ -175,6 +222,8 @@ int cellular_modem_init(void)
         LOG_WRN("nRF Modem Library init returned %d; cellular telemetry in fallback mode.", err);
     } else {
         LOG_INF("nRF9151 Modem Library initialized.");
+        /* Enable extended CEREG=5 so AT+CEREG? reports EMM reject cause_type & reject_cause */
+        (void)nrf_modem_at_printf("AT+CEREG=5");
     }
 #endif
 
@@ -203,6 +252,7 @@ int cellular_modem_connect(enum cellular_modem_mode mode)
     switch (mode) {
     case CELLULAR_MODE_LTE_M:        mode_str = "LTE-M (Cat-M1)"; break;
     case CELLULAR_MODE_NB_IOT:       mode_str = "NB-IoT (Cat-NB1/NB2)"; break;
+    case CELLULAR_MODE_AUTO:         mode_str = "AUTO (LTE-M + NB-IoT)"; break;
     case CELLULAR_MODE_DECT_NR_PLUS: mode_str = "DECT NR+ Mesh"; break;
     default: break;
     }
@@ -210,8 +260,12 @@ int cellular_modem_connect(enum cellular_modem_mode mode)
     LOG_INF("Initiating asynchronous nRF9151 cellular attach (%s)...", mode_str);
 
 #if defined(CONFIG_LTE_LINK_CONTROL)
-    enum lte_lc_system_mode sys_mode =
-        (mode == CELLULAR_MODE_NB_IOT) ? LTE_LC_SYSTEM_MODE_NBIOT_GPS : LTE_LC_SYSTEM_MODE_LTEM_GPS;
+    enum lte_lc_system_mode sys_mode = LTE_LC_SYSTEM_MODE_LTEM_GPS;
+    if (mode == CELLULAR_MODE_NB_IOT) {
+        sys_mode = LTE_LC_SYSTEM_MODE_NBIOT_GPS;
+    } else if (mode == CELLULAR_MODE_AUTO) {
+        sys_mode = LTE_LC_SYSTEM_MODE_LTEM_NBIOT_GPS;
+    }
     (void)lte_lc_system_mode_set(sys_mode, LTE_LC_SYSTEM_MODE_PREFER_AUTO);
 
     int err = lte_lc_connect_async(lte_evt_handler);
@@ -278,9 +332,10 @@ int cellular_modem_get_network_metadata(struct cellular_network_metadata *meta)
 
     if (!is_registered) {
         strncpy(meta->operator_name, "Searching...", sizeof(meta->operator_name));
-        strncpy(meta->rat_name, "NONE", sizeof(meta->rat_name));
-        meta->band_number = 0;
-        meta->tac = 0;
+        strncpy(meta->rat_name, cached_rat, sizeof(meta->rat_name) - 1U);
+        meta->rat_name[sizeof(meta->rat_name) - 1U] = '\0';
+        meta->band_number = cached_band;
+        meta->tac = cached_tac;
         strncpy(meta->ip_address, "0.0.0.0", sizeof(meta->ip_address));
         meta->roaming = false;
         return 0;
@@ -298,9 +353,26 @@ int cellular_modem_get_network_metadata(struct cellular_network_metadata *meta)
                  cached_mcc, cached_mnc);
     }
 
-    strncpy(meta->rat_name,
-            (current_mode == CELLULAR_MODE_NB_IOT) ? "NB-IoT" : "LTE-M",
-            sizeof(meta->rat_name));
+#if defined(CONFIG_LTE_LINK_CONTROL)
+    enum lte_lc_lte_mode live_mode = LTE_LC_LTE_MODE_NONE;
+    if (lte_lc_lte_mode_get(&live_mode) == 0) {
+        if (live_mode == LTE_LC_LTE_MODE_LTEM) {
+            strncpy(cached_rat, "LTE-M", sizeof(cached_rat));
+        } else if (live_mode == LTE_LC_LTE_MODE_NBIOT) {
+            strncpy(cached_rat, "NB-IoT", sizeof(cached_rat));
+        }
+    }
+#endif
+
+    if (strcmp(cached_rat, "NONE") != 0) {
+        strncpy(meta->rat_name, cached_rat, sizeof(meta->rat_name) - 1U);
+        meta->rat_name[sizeof(meta->rat_name) - 1U] = '\0';
+    } else {
+        strncpy(meta->rat_name,
+                (current_mode == CELLULAR_MODE_NB_IOT) ? "NB-IoT" :
+                (current_mode == CELLULAR_MODE_AUTO) ? "AUTO" : "LTE-M",
+                sizeof(meta->rat_name));
+    }
     meta->band_number = cached_band;
     meta->tac = cached_tac;
     strncpy(meta->ip_address, cached_ip, sizeof(meta->ip_address) - 1U);
@@ -361,6 +433,28 @@ int cellular_modem_set_psm_edrx(bool enable_psm, uint32_t psm_sec, bool enable_e
             enable_psm ? "ENABLED" : "DISABLED",
             enable_edrx ? "ENABLED" : "DISABLED");
     return 0;
+}
+
+int cellular_modem_log_diagnostics(void)
+{
+#if defined(CONFIG_NRF_MODEM_LIB)
+    LOG_INF("--------- Cellular Registration Diagnostics ---------");
+    log_at_diag_cmd("AT+CEREG?");
+    log_at_diag_cmd("AT+COPS?");
+    log_at_diag_cmd("AT+CSQ");
+    log_at_diag_cmd("AT+CESQ");
+    log_at_diag_cmd("AT%XSIM?");
+    log_at_diag_cmd("AT+CPIN?");
+    log_at_diag_cmd("AT%XMONITOR");
+    log_at_diag_cmd("AT+CGDCONT?");
+    log_at_diag_cmd("AT+CGPADDR=0");
+    log_at_diag_cmd("AT+CEER");
+    LOG_INF("-----------------------------------------------------");
+    return 0;
+#else
+    LOG_WRN("[CELL DIAG] NRF_MODEM_LIB disabled; AT diagnostics unavailable.");
+    return -ENOTSUP;
+#endif
 }
 
 int cellular_modem_sleep(void)

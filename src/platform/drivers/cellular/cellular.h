@@ -15,6 +15,7 @@ enum cellular_modem_mode {
     CELLULAR_MODE_OFFLINE = 0,      /**< Flight mode / offline */
     CELLULAR_MODE_LTE_M,            /**< LTE-M (eMTC) Cat-M1 */
     CELLULAR_MODE_NB_IOT,           /**< NB-IoT Cat-NB1/NB2 */
+    CELLULAR_MODE_AUTO,             /**< Dual-mode LTE-M + NB-IoT automatic operator selection */
     CELLULAR_MODE_DECT_NR_PLUS      /**< DECT NR+ non-cellular mesh */
 };
 
@@ -112,6 +113,14 @@ int cellular_modem_scan_neighbor_cells(struct cellular_neighbor_scan *scan);
  * @return 0 on success, negative POSIX error code on failure.
  */
 int cellular_modem_set_psm_edrx(bool enable_psm, uint32_t psm_sec, bool enable_edrx);
+
+/**
+ * @brief Query and log detailed modem AT registration diagnostics
+ *        (AT+CEREG?, AT+COPS?, AT+CSQ, AT%XSIM?, AT%XMONITOR, AT+CGDCONT?, AT+CGPADDR=0, AT+CEER).
+ *
+ * @return 0 on success, negative POSIX error code on failure.
+ */
+int cellular_modem_log_diagnostics(void);
 
 /**
  * @brief Put cellular modem into flight mode / low-power sleep state.

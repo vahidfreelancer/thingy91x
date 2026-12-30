@@ -140,24 +140,21 @@ config APP_SERVICE_STORAGE
     bool "LittleFS Non-Volatile Telemetry Storage Service"
 
 config APP_SERVICE_CRYPTO
-    bool "Hardware-Accelerated Cryptography Software Layer (nRF9151 CC310 / PSA)"
+    bool "Hardware-Accelerated Cryptography Software Layer (nRF9151 CC310 / Oberon)"
     select NRF_SECURITY
     select MBEDTLS_PSA_CRYPTO_C
-    select PSA_CRYPTO_DRIVER_CC3XX
     select PSA_WANT_GENERATE_RANDOM
-    select PSA_WANT_KEY_TYPE_CHACHA20
-    select PSA_WANT_ALG_STREAM_CIPHER
+    select NRF_OBERON
     help
-      Enable the memory-efficient, power-optimal Cryptography Layer accelerated
-      by the nRF9151 ARM TrustZone CryptoCell-310 hardware engine via TF-M PSA.
-      Provides ChaCha20-256 stream, in-place, and packet-framed encryption for
-      TCP and UDP socket communications.
+      Enable the memory-efficient, power-optimal Cryptography Layer providing
+      ChaCha20-256 stream, in-place, and packet-framed encryption for TCP and
+      UDP socket communications (using CC310 HW TRNG + Oberon ARMv8-M assembly
+      under factory USB-DFU TF-M Minimal, or TF-M CC310 PSA when full TF-M is enabled).
 
 config APP_CRYPTO_CHACHA20_POLY1305
     bool "ChaCha20-256-Poly1305 AEAD Socket Packet Authentication"
     depends on APP_SERVICE_CRYPTO
     default y
-    select PSA_WANT_ALG_CHACHA20_POLY1305
     help
       Also enable RFC 8439 ChaCha20-256-Poly1305 AEAD (128-bit MAC tag + AAD)
       for authenticated tamper-resistant UDP/TCP socket packets.
@@ -203,9 +200,9 @@ config APP_MAIN_THREAD_STACK_SIZE
       Stack size (in bytes) for dedicated application worker/control threads.
 
 config APP_HW_TEST_SERVER_HOST
-    string "Diagnostic TCP Server Hostname"
+    string "Diagnostic TCP Server Hostname or IPv4"
     depends on APP_PROFILE_HW_TEST
-    default "s4.sytemonitor.co.uk"
+    default "31.187.72.179"
 
 config APP_HW_TEST_SERVER_FALLBACK_IP
     string "Diagnostic TCP Server Fallback IPv4"
@@ -215,12 +212,12 @@ config APP_HW_TEST_SERVER_FALLBACK_IP
 config APP_HW_TEST_SERVER_PORT
     int "Diagnostic TCP Server Port"
     depends on APP_PROFILE_HW_TEST
-    default 1200
+    default 12001
 
 config APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
     int "Inactivity Deep-Sleep Timeout (seconds)"
     depends on APP_PROFILE_HW_TEST
-    default 60
+    default 240
 
 config APP_ENV_MONITOR_SERVER_HOST
     string "Environmental Monitor TCP Server Hostname"

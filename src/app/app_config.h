@@ -88,7 +88,7 @@
 #ifdef CONFIG_APP_HW_TEST_SERVER_HOST
 #define SERVER_HOST                      CONFIG_APP_HW_TEST_SERVER_HOST
 #else
-#define SERVER_HOST                      "s4.sytemonitor.co.uk"
+#define SERVER_HOST                      "31.187.72.179"
 #endif
 
 #ifdef CONFIG_APP_HW_TEST_SERVER_FALLBACK_IP
@@ -100,13 +100,13 @@
 #ifdef CONFIG_APP_HW_TEST_SERVER_PORT
 #define SERVER_PORT                      CONFIG_APP_HW_TEST_SERVER_PORT
 #else
-#define SERVER_PORT                      1200
+#define SERVER_PORT                      12001
 #endif
 
 #ifdef CONFIG_APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
 #define INACTIVITY_TIMEOUT_SEC           CONFIG_APP_HW_TEST_INACTIVITY_TIMEOUT_SEC
 #else
-#define INACTIVITY_TIMEOUT_SEC           60
+#define INACTIVITY_TIMEOUT_SEC           240
 #endif
 
 #define JSON_BUFFER_SIZE                 1280
